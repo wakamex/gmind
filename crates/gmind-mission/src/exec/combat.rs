@@ -3976,6 +3976,34 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn both_guns_hit_a_ship_that_crosses_close_by_while_the_drill_closes_in_on_it() {
+        // Both Railguns, while the ship closes in from 20 km to 15 km by its moves, at a ship that crosses at 40 m/s, as a
+        // Frail Mycena flies, or at 150 m/s.
+        for crossing_mps in [40.0, 150.0] {
+            let mut game = by_rules(two_guns(&[[0.0, 0.0, 20_000.0]]));
+            let target = &mut game.npcs[0];
+            (target.velocity, target.hull, target.seen_s) = ([crossing_mps, 0.0, 0.0], 100_000.0, Some(-10.0));
+            game.order_s = 0.005;
+            for gun in [&mut game.gun, &mut game.second_gun] {
+                gun.as_mut().unwrap().loaded = 20;
+            }
+            let moves = json!(["when distance > 16 km: close to 15 km", "otherwise: hold"]);
+            let fields = json!({"max_shots": 8, "max_range_m": 42_000.0, "moves": moves});
+            let (out, shots, _) = drill_and_log(&mut game, fields, RunOptions::default()).await;
+            assert_eq!(out.unwrap()["ended"], "all shots fired", "{crossing_mps} m/s");
+            let mut guns: Vec<String> = shots.iter().map(|shot| shot["module_id"].to_string()).collect();
+            guns.sort();
+            guns.dedup();
+            let how = |key: &str| shots.iter().map(|shot| shot[key].as_f64().unwrap_or(f64::NAN).round()).collect::<Vec<_>>();
+            let (ranges, speeds, misses) = (how("range_m"), how("ship_mps"), how("miss_m"));
+            assert_eq!(guns.len(), 2, "{crossing_mps} m/s: {guns:?}");
+            assert!(shots.iter().all(|shot| shot["hit"] == true), "{crossing_mps} m/s: {ranges:?} {speeds:?} {misses:?}");
+            // Some of them while the ship moves fast after a Leap.
+            assert!(speeds.iter().any(|mps| *mps > 100.0), "{crossing_mps} m/s: {speeds:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_drill_moves_round_one_feral_and_hits_it_while_no_leap_is_on() {
         // The game panics at a slug fired during a Leap. The last is the rule that the simulator found best for a new ship.
         let circle = json!(["otherwise: keep 2 km, circle"]);
