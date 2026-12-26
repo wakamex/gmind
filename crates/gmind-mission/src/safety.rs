@@ -716,6 +716,19 @@ impl SafetySnapshot {
         (self.stranded, self.danger) = (true, None);
     }
 
+    /// The same without the ship of `ball_id`, against whom the ship fights a duel. So [`SafetySnapshot::danger`] and
+    /// every reason to leave are those of the others in view, as beside the partner of a spar.
+    pub fn without_opponent(&self, ball_id: &str, limits: &SafetyLimits) -> Self {
+        let mut others = self.clone();
+        for ships in [&mut others.all_players, &mut others.nearby_players, &mut others.aggressors] {
+            ships.retain(|ship| ship.ball_id != ball_id);
+        }
+        if !others.stranded {
+            others.danger = group_fire(&others, limits);
+        }
+        others
+    }
+
     pub fn is_shaded(&self, sunlit_k: f64) -> bool {
         self.external_k < sunlit_k
     }

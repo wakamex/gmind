@@ -125,7 +125,7 @@ mod tests {
     use super::*;
     use crate::exec::leap_game::{Change, LeapGame};
     use crate::overlay::LocalOverlay;
-    use crate::safety::{certify_start_mining_live, read_safety_snapshot, snapshot_from_values};
+    use crate::safety::{certify_start_mining_live, company_refusals, read_safety_snapshot, snapshot_from_values};
     use ghost_world::safety_filter::SafetyDecision;
 
     /// A ship at rest in shade, and beside it a member of its tribe and a pilot of another, who could kill it together.
@@ -260,6 +260,27 @@ mod tests {
             let aim = Some([501_505.0, aim_y, 0.0]);
             let verdict = certify_start_mining_live(&mut game, &snap, "ore", aim, &[]).await;
             assert_eq!(matches!(verdict, SafetyDecision::Allow { .. }), is_free, "{verdict:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ship_in_a_duel_leaves_when_the_others_in_view_could_kill_it() {
+        // Two of them could, and one alone could not. Without the charge for a Leap away, distance decides.
+        for (others, could_kill) in [(&[][..], false), (&["Pal"], false), (&["Pal", "Third"], true)] {
+            for (charge_mj, leaves) in [(250.0, could_kill), (1.0, !others.is_empty())] {
+                let mut game = beside_two();
+                (game.tribe, game.capacitor_mj, game.attackers) = (None, charge_mj, vec!["Mate"]);
+                game.players.truncate(1);
+                game.players.extend(others.iter().map(|name| (*name, [501_505.0, -3_000.0, 0.0], [0.0; 3])));
+                let limits = SafetyLimits::default();
+                let mut snap = read_safety_snapshot(&mut game, &limits).await.unwrap();
+                let rest = snap.without_opponent("Mate", &limits);
+                let why = company_refusals(&rest, &limits).join("; ");
+                assert_eq!((!why.is_empty(), why.contains("Mate")), (leaves, false), "{others:?}, {charge_mj} MJ: {why}");
+                assert_eq!((snap.aggressors.len(), rest.aggressors.len()), (1, 0));
+                snap.strand();
+                assert_eq!(snap.without_opponent("Mate", &limits).danger, None);
+            }
         }
     }
 }
