@@ -636,6 +636,11 @@ struct Drill<'a> {
     cross_gain: f64,
     /// How many slugs the guns have fired.
     slugs_fired: usize,
+    /// When the first slug was ordered, and the first that hit, in ms since the epoch.
+    first_shot_ms: Option<u64>,
+    first_hit_ms: Option<u64>,
+    /// The `drill_look` records of the looks at the target that the drill has yet to log.
+    looks: Vec<Value>,
     /// Why the last attempts to fire failed, since a shot.
     misfires: Vec<String>,
     /// The times of the game's messages of hits that the drill has put down to its shots, which take them in the order
@@ -739,6 +744,9 @@ pub async fn execute_kite_drill(
         crossed: None,
         cross_gain: 1.0,
         slugs_fired: 0,
+        first_shot_ms: None,
+        first_hit_ms: None,
+        looks: Vec::new(),
         misfires: Vec::new(),
         claimed: Vec::new(),
         on_way: Vec::new(),
@@ -779,6 +787,8 @@ pub async fn execute_kite_drill(
         "guns": drill.weapons.len(),
         "shots_fired": drill.shots,
         "hits": drill.hits,
+        "first_shot_ms": drill.first_shot_ms,
+        "first_hit_ms": drill.first_hit_ms,
         "misses": drill.misses,
         "kills": drill.kills,
         "damage": drill.damage,
@@ -1763,6 +1773,9 @@ impl Drill<'_> {
             self.ahead.entry(kind).or_default().extend(checked);
         }
         let sight = sight?;
+        if let Some(seen) = self.track.seen.last().filter(|seen| seen.asked == asked) {
+            self.looks.push(look_record(ball_id, seen, sight.target_velocity()));
+        }
         self.ship_mps = norm(sight.ship_velocity);
         if let Some(velocity) = sight.target_velocity() {
             self.eyes.target_velocity.set(velocity);
@@ -1770,8 +1783,12 @@ impl Drill<'_> {
         Some(sight)
     }
 
-    /// Logs how the ship moved round each target that the helm has left since the drill last did.
-    fn log_moved(&self, ctx: &ExecContext<'_>) {
+    /// Logs the looks at the target, and how the ship moved round each target that the helm has left, since the drill
+    /// last did.
+    fn log_moved(&mut self, ctx: &ExecContext<'_>) {
+        for record in self.looks.drain(..) {
+            ctx.options.log_decision("drill_look", record);
+        }
         for record in self.eyes.moved.take() {
             ctx.options.log_decision("drill_moved", record);
         }
@@ -1983,6 +2000,7 @@ impl Drill<'_> {
         // Its next shot counts from one slug fewer, also where the drill has not counted them since.
         weapon.slugs = weapon.slugs.map(|slugs| if unarmed { slugs } else { slugs - 1.0 });
         self.slugs_fired += 1;
+        self.first_shot_ms.get_or_insert(shot.at_ms);
         Some(shot)
     }
 
@@ -2212,6 +2230,7 @@ impl Drill<'_> {
         let meets_s = (shot.at - looked).as_secs_f64() + shot.flight_s;
         let meets_at = course.map_or(target, |course| course.place_after(meets_s));
         if hit {
+            self.first_hit_ms = Some(self.first_hit_ms.map_or(shot.at_ms, |first| first.min(shot.at_ms)));
             self.last_hits.retain(|(id, ..)| id != ball_id);
             self.last_hits.push((ball_id.clone(), shot.at_ms, meets_at));
         }
@@ -2341,6 +2360,24 @@ struct Seen {
     ship: Vec3,
     ship_velocity: Vec3,
     target: Vec3,
+}
+
+/// The `drill_look` record of the look `seen` at the target `ball_id`: when it was, where the target and the ship were,
+/// how fast and which way the ship went, and the target as its course of the last few seconds tells, where that is known.
+fn look_record(ball_id: &Value, seen: &Seen, target_velocity: Option<Vec3>) -> Value {
+    let at_ms = now_ms().saturating_sub(u64::try_from(seen.asked.elapsed().as_millis()).unwrap_or(u64::MAX));
+    let metres = |way: Vec3| way.map(f64::round);
+    let tenths = |way: Vec3| way.map(|part| (part * 10.0).round() / 10.0);
+    json!({
+        "at_ms": at_ms,
+        "target_ball_id": ball_id,
+        "distance_m": norm(sub(seen.target, seen.ship)).round(),
+        "target": metres(seen.target),
+        "target_velocity": target_velocity.map(tenths),
+        "target_mps": target_velocity.map(|velocity| (norm(velocity) * 10.0).round() / 10.0),
+        "ship": metres(seen.ship),
+        "ship_velocity": tenths(seen.ship_velocity),
+    })
 }
 
 impl Track {
@@ -3967,6 +4004,28 @@ mod tests {
             assert!(lines == 1 || moved[0]["distance_m"]["last"].as_f64() < Some(4_500.0), "{moves}: {}", moved[0]);
             // It has let go of the ship.
             assert!(game.assisted && (game.pitch, game.yaw) == (0.0, 0.0) && !game.leaping(), "{moves}");
+            // Each look at the target is logged, four a second, with where the target and the ship were and how they moved.
+            let looks = decisions(&log, "drill_look");
+            let at_s = |look: &Value| look["at_ms"].as_f64().unwrap() / 1e3;
+            let (first, last) = (looks[0], looks[looks.len() - 1]);
+            let span_s = at_s(last) - at_s(first);
+            assert!(span_s > 5.0 && looks.len() as f64 >= 3.0 * span_s, "{moves}: {} looks in {span_s:.1} s", looks.len());
+            assert!(looks.windows(2).all(|pair| at_s(pair[0]) <= at_s(pair[1])), "{moves}");
+            assert_eq!(first["distance_m"], 10_000.0, "{first}");
+            let place = |look: &Value, key: &str| parse_vec3(&look[key]).unwrap();
+            for look in &looks {
+                assert_eq!((&look["target_ball_id"], &look["target"]), (&json!("npc-1"), &first["target"]), "{look}");
+                let apart_m = norm(sub(place(look, "target"), place(look, "ship")));
+                assert!((apart_m - look["distance_m"].as_f64().unwrap()).abs() <= 1.0, "{look}");
+                // The feral stands still.
+                assert!(look["target_mps"].as_f64().is_none_or(|mps| mps < 1.0), "{look}");
+            }
+            assert!(looks.iter().any(|look| look["target_mps"].is_f64()), "{moves}");
+            assert!(looks.iter().any(|look| norm(place(look, "ship_velocity")) > 300.0), "{moves}");
+            // And when the first slug went, and the first that hit.
+            let summary = &decisions(&log, "drill_summary")[0];
+            let fired = |hit: bool| shots.iter().filter(|shot| !hit || shot["hit"] == true).filter_map(|shot| shot["fired_ms"].as_u64()).min();
+            assert_eq!((summary["first_shot_ms"].as_u64(), summary["first_hit_ms"].as_u64()), (fired(false), fired(true)), "{summary}");
         }
     }
 
