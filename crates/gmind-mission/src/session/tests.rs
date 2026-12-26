@@ -1909,7 +1909,8 @@ async fn fuel_below_the_reserve_is_told_once_until_there_was_enough_again() {
     let _ = std::fs::remove_dir_all(&dir);
     let has_kg: Vec<_> = named(&log, "reserve_low").iter().map(|low| low["total_fuel_kg"].as_f64()).collect();
     assert_eq!((has_kg, named(&log, "fuel_low").len()), (vec![Some(790.0), Some(780.0)], 0));
-    assert_eq!(told, if cfg!(unix) { 2 } else { 0 }, "what the hook is told");
+    // (a Windows machine may have a `tee` or none)
+    assert!(told == 2 || cfg!(windows) && told == 0, "the hook is told {told} times");
 }
 
 /// The client would hold back the order that ends the Leap until the game has refuelled the ship.
