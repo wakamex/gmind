@@ -855,8 +855,7 @@ impl FakeGame {
         for file in ["stack", "control", "status", "atlas", "overlay"] {
             daemon.arg(format!("--{file}")).arg(self.home.join(file));
         }
-        let stack = "format = 1\n[[missions]]\nid = \"flight\"\npriority = 2\npath = \"flight.json\"\n";
-        std::fs::write(self.home.join("stack"), stack).unwrap();
+        std::fs::write(self.home.join("stack"), FLIGHT).unwrap();
         let daemon = Running(daemon.spawn().unwrap());
         let deadline = Instant::now() + Duration::from_secs(25);
         while Instant::now() < deadline && !self.control.lock().unwrap().flies {
@@ -879,6 +878,9 @@ impl Drop for FakeGame {
     }
 }
 
+/// A stack with a flight that does not end.
+const FLIGHT: &str = "format = 1\n[[missions]]\nid = \"flight\"\npriority = 2\npath = \"flight.json\"\n";
+
 /// A program that ends with its test, also when that fails.
 struct Running(Child);
 
@@ -900,8 +902,7 @@ async fn daemon_regains_control_after(loss: ControlLoss, name: &str) {
     for file in ["stack", "control", "status", "atlas", "overlay"] {
         daemon.arg(format!("--{file}")).arg(home.join(file));
     }
-    let stack = "format = 1\n[[missions]]\nid = \"flight\"\npriority = 2\npath = \"flight.json\"\n";
-    std::fs::write(home.join("stack"), stack).unwrap();
+    std::fs::write(home.join("stack"), FLIGHT).unwrap();
     let daemon = Running(daemon.spawn().unwrap());
 
     let sessions = || {
@@ -1030,6 +1031,104 @@ async fn a_daemon_that_starts_again_leaves_a_picture_on_that_somebody_has_turned
         assert_eq!(log.contains("render_off"), looks_after_it, "{run}: {log}");
         assert_eq!(std::mem::take(&mut game.control.lock().unwrap().render_off), looks_after_it, "{run}");
     }
+}
+
+/// Ends the daemon that has written this status, because a swap leaves one that is nobody's child.
+struct Swapped(PathBuf);
+
+impl Swapped {
+    fn status(&self) -> Value {
+        let text = std::fs::read_to_string(&self.0).unwrap_or_default();
+        serde_json::from_str(&text).unwrap_or_default()
+    }
+
+    /// The process of a daemon that rests, once it has looked at the game again.
+    async fn looks_again(&self) -> u64 {
+        let before = self.status()["ticks"].clone();
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while self.status()["ticks"] == before {
+            assert!(Instant::now() < deadline, "no daemon flies: {}", self.status());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.status()["pid"].as_u64().unwrap()
+    }
+}
+
+impl Drop for Swapped {
+    fn drop(&mut self) {
+        if let Some(pid) = self.status()["pid"].as_u64() {
+            let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_swap_that_fails_leaves_the_ship_with_its_daemon() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let game = FakeGame::start(ControlLoss::Never, "swap");
+    let at = |name: &str| game.home.join(name);
+    let program = |name: &str, does: &str| {
+        std::fs::write(at(name), format!("#!/bin/sh\n{does}\n")).unwrap();
+        std::fs::set_permissions(at(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::read_to_string(at(name)).unwrap()
+    };
+    let (gmind, stack) = (program("gmind", "exit 1"), at("stack"));
+    let flies = program("flies", &format!("exec '{}' \"$@\"", gmind_bin()));
+    program("ends", "[ \"$1\" = --version ] || { echo it does not know \"$1\" >&2; exit 3; }");
+    program("hangs", "[ \"$1\" = --version ] || exec sleep 600");
+    let swap = |to: &str, target: &Path, timeout_s: &str| {
+        let mut swap = game.gmind();
+        swap.args(["daemon", "swap", "--json", "--timeout-s", timeout_s, "--replace"]).arg(at(to));
+        for (option, path) in [("--target", target), ("--control", &at("control")), ("--status", &at("status"))] {
+            swap.arg(option).arg(path);
+        }
+        let out = swap.output().unwrap();
+        (out.status.success(), String::from_utf8([out.stdout, out.stderr].concat()).unwrap())
+    };
+    let signal = |signal: &str, pid: u64| {
+        assert!(Command::new("kill").args([signal, &pid.to_string()]).status().unwrap().success());
+    };
+    let is_there = |name: &str, text: &str| assert_eq!(std::fs::read_to_string(at(name)).unwrap(), text, "{name}");
+
+    let mut daemon = game.flying_daemon().await;
+    // A process that has ended goes only when its parent has asked for it.
+    std::thread::spawn(move || daemon.0.wait());
+    let daemon = Swapped(at("status"));
+    std::fs::write(at("stack"), "format = 1\n").unwrap();
+    let first = daemon.looks_again().await;
+    let flies_on = format!("pid {first} flies on");
+
+    let (went, said) = swap("flies", &stack.join("gmind"), "60");
+    assert!(!went && said.contains(&flies_on), "a folder that cannot be made: {said}");
+    assert_eq!(daemon.looks_again().await, first);
+
+    signal("-STOP", first);
+    let (went, said) = swap("flies", &at("gmind"), "1");
+    signal("-CONT", first);
+    assert!(!went && said.contains("the daemon flies on") && said.contains("timed out after 1s"), "{said}");
+    is_there("gmind", &gmind);
+    assert_eq!(daemon.looks_again().await, first);
+
+    let mut last = first;
+    let said_why = "exit status: 3. it does not know daemon";
+    for (new, timeout_s, why) in [("ends", "60", said_why), ("hangs", "10", "at the game after 10s")] {
+        let (went, said) = swap(new, &at("gmind"), timeout_s);
+        let pid = daemon.looks_again().await;
+        let is_back = format!("the old one is back in its place and flies as pid {pid}");
+        assert!(!went && said.contains(&is_back) && said.contains(why), "{new}: {said}");
+        is_there("gmind", &gmind);
+        assert_ne!(std::mem::replace(&mut last, pid), pid);
+    }
+
+    // The new daemon goes straight into a flight that keeps it from a second look.
+    std::fs::write(at("stack"), FLIGHT).unwrap();
+    let (went, said) = swap("flies", &at("gmind"), "60");
+    let pid = daemon.status()["pid"].as_u64().unwrap();
+    assert!(went && said.contains(&format!("\"new_pid\": {pid},")), "{said}");
+    is_there("gmind", &flies);
+    is_there("gmind.bak", &gmind);
+    assert_ne!(pid, last);
 }
 
 #[cfg(feature = "comms")]

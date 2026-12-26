@@ -725,10 +725,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
             self.ship = Aboard::default();
             self.options.gun_power.forget();
         }
+        let is_first_look = self.status.ticks == 0;
         self.status.ticks = self.ticks;
         self.status.updated_ms = now_ms();
         self.status.solar_system_id = Some(snap.solar_system_id);
         self.status.external_k = Some(snap.external_k);
+        // A swap waits for it, and a step that begins now may keep the loop for minutes.
+        if is_first_look {
+            self.write_status();
+        }
         self.note_events(&snap).await;
 
         // Right after a jump the game has the ship in space without a ball or a place for 1 to 3 s, while it loads the

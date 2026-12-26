@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1895,6 +1895,11 @@ impl DaemonStatus {
             external_k: None,
         }
     }
+
+    /// Whether its last session is over, so that nobody flies the ship any more.
+    fn is_over(&self) -> bool {
+        matches!(self.state.as_str(), "stopped" | "ready_for_swap" | "idle_done" | "deadman_released")
+    }
 }
 
 /// External plugin hook invoked on daemon lifecycle or safety events (receives event JSON on stdin).
@@ -2168,6 +2173,7 @@ pub struct SwapOptions {
     pub program: String,
     pub character: Option<String>,
     pub pid: Option<u64>,
+    /// For the old daemon to leave, and again for the next one to look at the game.
     pub timeout: Duration,
     pub no_relaunch: bool,
 }
@@ -2249,117 +2255,181 @@ pub fn verify_staged_binary(
     Ok(version)
 }
 
-/// Atomically replaces `target_exe` with `staged_exe`, preserving the previous binary at
-/// `<target>.bak` for 1-step rollback. Copies into the target directory first so renames stay on
-/// the same filesystem, and retries briefly for Windows file-lock release.
-pub fn atomic_replace_binary(staged_exe: &Path, target_exe: &Path) -> Result<PathBuf> {
-    if !staged_exe.exists() {
-        anyhow::bail!("staged binary not found: {}", staged_exe.display());
-    }
-    if let (Ok(a), Ok(b)) = (
-        std::fs::canonicalize(staged_exe),
-        std::fs::canonicalize(target_exe),
-    ) && a == b
-    {
-        anyhow::bail!(
-            "staged binary and target binary are the same file: {}",
-            target_exe.display()
-        );
-    }
-    let parent = target_exe
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-
-    let file_name = target_exe
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("gmind");
-    let tmp_new = parent.join(format!("{file_name}.new.{}", std::process::id()));
-    let backup_exe = parent.join(format!("{file_name}.bak"));
-
-    std::fs::copy(staged_exe, &tmp_new).with_context(|| {
-        format!(
-            "copying staged binary {} -> {}",
-            staged_exe.display(),
-            tmp_new.display()
-        )
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_new, std::fs::Permissions::from_mode(0o755));
-    }
-
-    // Remove stale backup and move existing binary aside, retrying up to 5 s for Windows handle release.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut moved_old = false;
-    if target_exe.exists() {
-        loop {
-            if backup_exe.exists() {
-                let _ = std::fs::remove_file(&backup_exe);
-            }
-            match std::fs::rename(target_exe, &backup_exe) {
-                Ok(()) => {
-                    moved_old = true;
-                    break;
-                }
-                Err(err) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(100));
-                    let _ = err;
-                }
-                Err(err) => {
-                    let _ = std::fs::remove_file(&tmp_new);
-                    return Err(err).with_context(|| {
-                        format!(
-                            "moving existing binary {} -> {} (is another process holding it open?)",
-                            target_exe.display(),
-                            backup_exe.display()
-                        )
-                    });
-                }
-            }
-        }
-    }
-
-    if let Err(err) = std::fs::rename(&tmp_new, target_exe) {
-        let _ = std::fs::remove_file(&tmp_new);
-        if moved_old {
-            let _ = std::fs::rename(&backup_exe, target_exe);
-        }
-        return Err(err).with_context(|| {
-            format!(
-                "installing new binary {} -> {} (rolled back previous binary)",
-                tmp_new.display(),
-                target_exe.display()
-            )
-        });
-    }
-
-    Ok(backup_exe)
+/// A program that has taken the place of another, whose file lies in the same folder under another name.
+struct Replacement {
+    target_exe: PathBuf,
+    backup_exe: PathBuf,
+    /// Where the new file lay before it was at `target_exe`.
+    staging: PathBuf,
 }
 
-/// Spawns a detached background process from an explicit executable path and argument vector.
-pub fn spawn_detached_process(exe: &Path, args: &[String]) -> Result<u32> {
+impl Replacement {
+    /// Puts a copy of `staged_exe` at `target_exe`. The old program can run all the while, also on Windows, which only
+    /// keeps its file from being removed or overwritten. On an error it is in its place as before.
+    fn make(staged_exe: &Path, target_exe: &Path) -> Result<Self> {
+        if !staged_exe.exists() {
+            anyhow::bail!("staged binary not found: {}", staged_exe.display());
+        }
+        if let (Ok(a), Ok(b)) = (
+            std::fs::canonicalize(staged_exe),
+            std::fs::canonicalize(target_exe),
+        ) && a == b
+        {
+            anyhow::bail!(
+                "staged binary and target binary are the same file: {}",
+                target_exe.display()
+            );
+        }
+        if let Some(folder) = target_exe.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        let made = Self {
+            target_exe: target_exe.to_owned(),
+            backup_exe: free_backup(target_exe),
+            staging: beside(target_exe, &format!(".new.{}", std::process::id())),
+        };
+        made.put_in_place(staged_exe).inspect_err(|_| {
+            let _ = std::fs::remove_file(&made.staging);
+        })?;
+        Ok(made)
+    }
+
+    fn put_in_place(&self, staged_exe: &Path) -> Result<()> {
+        std::fs::copy(staged_exe, &self.staging).with_context(|| {
+            format!("copying staged binary {} -> {}", staged_exe.display(), self.staging.display())
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.staging, std::fs::Permissions::from_mode(0o755));
+        }
+        take_place(&self.staging, &self.target_exe, &self.backup_exe)
+    }
+
+    /// Puts the old program back into its place, whether the new one runs or not.
+    fn undo(&self) -> Result<()> {
+        if self.backup_exe.exists() {
+            take_place(&self.backup_exe, &self.target_exe, &self.staging)?;
+        } else {
+            move_file(&self.target_exe, &self.staging)?;
+        }
+        let _ = std::fs::remove_file(&self.staging);
+        Ok(())
+    }
+}
+
+/// The path of a file beside this one, whose name begins with that of this one.
+fn beside(file: &Path, ending: &str) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(ending);
+    name.into()
+}
+
+/// A free name for a program that has to make room: `<target>.bak`, or `<target>.bak2` and so on while a process still
+/// runs from an older one, because Windows does not remove its file. All others are removed.
+fn free_backup(target_exe: &Path) -> PathBuf {
+    let backup = |n: u32| beside(target_exe, &if n == 1 { ".bak".to_owned() } else { format!(".bak{n}") });
+    for n in 1..10 {
+        let _ = std::fs::remove_file(backup(n));
+    }
+    (1..).map(backup).find(|path| !path.exists()).expect("a file name with one of these numbers is free")
+}
+
+/// Moves the file `new` to `place`, and the one that is there, if any, to `aside`. On an error that one is back.
+fn take_place(new: &Path, place: &Path, aside: &Path) -> Result<()> {
+    let had_one = place.exists();
+    if had_one {
+        move_file(place, aside)?;
+    }
+    move_file(new, place).or_else(|err| {
+        if had_one {
+            move_file(aside, place).with_context(|| format!("{err:#}, and nothing is at {} now", place.display()))?;
+        }
+        Err(err)
+    })
+}
+
+/// Renames a file. For up to 5 s it tries again while another program holds the file open, as a virus scanner on Windows
+/// does with a program that it has not seen before.
+fn move_file(from: &Path, to: &Path) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match std::fs::rename(from, to) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            done => {
+                return done.with_context(|| {
+                    format!("moving {} -> {} (is another process holding it open?)", from.display(), to.display())
+                });
+            }
+        }
+    }
+}
+
+/// Has the daemon finish what must not go out twice, and waits until its process has ended. One that does not get that
+/// far in time flies on.
+fn see_off(opts: &SwapOptions, pid: u32) -> Result<()> {
+    write_swap_request(&opts.control_file, &opts.reason)?;
+    let has_ended = || {
+        let deadline = Instant::now() + opts.timeout;
+        while gmind_client::process_alive(u64::from(pid)) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        true
+    };
+    // The daemon removes the request when it goes by it, so without one to take back it is about to end.
+    let is_gone = has_ended() || std::fs::remove_file(&opts.control_file).is_err() && has_ended();
+    clear_control_file(&opts.control_file);
+    if !is_gone {
+        let status = read_daemon_status(&opts.status_file).ok().flatten();
+        anyhow::bail!(
+            "timed out after {}s waiting for daemon pid {pid} to reach ready_for_swap and exit ({})",
+            opts.timeout.as_secs(),
+            status.and_then(|st| st.last_event).unwrap_or_else(|| "it does not say why".into())
+        );
+    }
+    Ok(())
+}
+
+/// Starts a detached daemon and waits until it has looked at the game, for as long as the swap waits at most. Returns its
+/// status then, or none for one that has not looked yet. One that ends is an error.
+fn launch(exe: &Path, args: &[String], opts: &SwapOptions) -> Result<(Child, Option<DaemonStatus>)> {
+    let started_ms = now_ms();
+    let stderr_file = opts.status_file.with_extension("stderr.txt");
+    let stderr = std::fs::File::create(&stderr_file).map_or_else(|_| Stdio::null(), Stdio::from);
     let mut cmd = Command::new(exe);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(stderr);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         // DETACHED_PROCESS (0x00000008) | CREATE_NEW_PROCESS_GROUP (0x00000200)
         cmd.creation_flags(0x0000_0208);
     }
-    let child = cmd
-        .spawn()
-        .with_context(|| format!("relaunching {}", exe.display()))?;
-    Ok(child.id())
+    let mut daemon = cmd.spawn().with_context(|| format!("starting {}", exe.display()))?;
+    let deadline = Instant::now() + opts.timeout;
+    while Instant::now() < deadline {
+        let status = read_daemon_status(&opts.status_file).ok().flatten();
+        let looks = status.filter(|st| st.updated_ms >= started_ms && st.ticks >= 1 && !st.is_over());
+        if looks.is_some() {
+            return Ok((daemon, looks));
+        }
+        if let Some(end) = daemon.try_wait()? {
+            let said = std::fs::read_to_string(&stderr_file).unwrap_or_default();
+            anyhow::bail!("it ended with {end}. {}", said.trim());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Ok((daemon, None))
 }
 
 /// Executes a fire-and-forget, wait-for-ready, or full atomic binary swap + relaunch workflow.
+///
+/// The old daemon flies on until the new program is in its place. When the new one does not come up, the old one is put
+/// back and started again, so that a swap that fails leaves the ship with a daemon.
 pub fn execute_daemon_swap(opts: &SwapOptions) -> Result<SwapReport> {
     let mut report = SwapReport {
         old_pid: None,
@@ -2393,19 +2463,12 @@ pub fn execute_daemon_swap(opts: &SwapOptions) -> Result<SwapReport> {
     }
 
     // 2. Inspect current daemon status (if any) to capture old PID, exe path, and launch args.
-    let prior_status = read_daemon_status(&opts.status_file).ok().flatten();
-    let mut daemon_active = false;
-    let mut launch_args: Vec<String> = Vec::new();
-    if let Some(ref st) = prior_status {
+    let prior = read_daemon_status(&opts.status_file).ok().flatten();
+    if let Some(st) = &prior {
         report.old_pid = Some(st.pid);
         report.old_version = st.version.clone();
-        launch_args = st.launch_args.clone();
-        let terminal = matches!(
-            st.state.as_str(),
-            "stopped" | "ready_for_swap" | "idle_done" | "deadman_released"
-        );
-        daemon_active = !terminal && gmind_client::process_alive(u64::from(st.pid));
     }
+    let flying = prior.as_ref().filter(|st| !st.is_over() && gmind_client::process_alive(u64::from(st.pid)));
 
     // 3. Fire-and-forget mode (default when neither --wait nor --replace is given).
     if !opts.wait && opts.replace_with.is_none() {
@@ -2413,93 +2476,72 @@ pub fn execute_daemon_swap(opts: &SwapOptions) -> Result<SwapReport> {
         return Ok(report);
     }
 
-    // 4. Request graceful swap and wait for `ready_for_swap` + old PID exit when daemon is active.
-    if daemon_active {
-        write_swap_request(&opts.control_file, &opts.reason)?;
-        let deadline = Instant::now() + opts.timeout;
-        let old_pid = report.old_pid.unwrap_or(0);
-        loop {
-            let st_ready = read_daemon_status(&opts.status_file)
-                .ok()
-                .flatten()
-                .is_some_and(|st| {
-                    matches!(
-                        st.state.as_str(),
-                        "ready_for_swap" | "stopped" | "idle_done" | "deadman_released"
-                    )
-                });
-            let pid_gone = old_pid == 0 || !gmind_client::process_alive(u64::from(old_pid));
-            if st_ready && pid_gone {
-                clear_control_file(&opts.control_file);
-                report.waited_ready = true;
-                break;
-            }
-            if Instant::now() >= deadline {
-                clear_control_file(&opts.control_file);
-                anyhow::bail!(
-                    "timed out after {}s waiting for daemon pid {} to reach ready_for_swap and exit (swap request cleared; binary untouched)",
-                    opts.timeout.as_secs(),
-                    old_pid
-                );
-            }
-            std::thread::sleep(Duration::from_millis(200));
+    // 4. Without a new program only see the old one off.
+    let Some(staged) = &opts.replace_with else {
+        if let Some(old) = flying {
+            see_off(opts, old.pid)?;
+            report.waited_ready = true;
         }
+        return Ok(report);
+    };
+
+    // 5. Put the new program in place while the old daemon flies on.
+    let target_exe = opts
+        .target_exe
+        .clone()
+        .or_else(|| prior.as_ref()?.exe_path.as_deref().map(PathBuf::from))
+        .or_else(|| std::env::current_exe().ok())
+        .context("could not determine target gmind executable path; pass --target <PATH>")?;
+    let relaunched = flying.filter(|_| !opts.no_relaunch);
+    if let Some(old) = relaunched.filter(|old| old.launch_args.is_empty()) {
+        anyhow::bail!("daemon pid {} does not tell how it was started, so it takes --no-relaunch", old.pid);
     }
+    let made = Replacement::make(staged, &target_exe).with_context(|| match flying {
+        Some(old) => format!("nothing was swapped, and daemon pid {} flies on", old.pid),
+        None => "nothing was swapped".into(),
+    })?;
 
-    // 5. Atomically replace target binary (preserving .bak) if --replace was supplied.
-    if let Some(ref staged) = opts.replace_with {
-        let target_exe = opts
-            .target_exe
-            .clone()
-            .or_else(|| {
-                prior_status
-                    .as_ref()
-                    .and_then(|s| s.exe_path.as_deref())
-                    .map(PathBuf::from)
-            })
-            .or_else(|| std::env::current_exe().ok())
-            .context("could not determine target gmind executable path; pass --target <PATH>")?;
-        let backup = atomic_replace_binary(staged, &target_exe)?;
-        report.target_exe = Some(target_exe.clone());
-        report.backup_exe = Some(backup.clone());
-        report.replaced = true;
+    // 6. Request graceful swap and wait for the old PID's exit when daemon is active.
+    if let Some(old) = flying {
+        if let Err(err) = see_off(opts, old.pid) {
+            made.undo().with_context(|| format!("{err:#}, and its program is not back in its place"))?;
+            return Err(err.context("nothing was swapped, and the daemon flies on"));
+        }
+        report.waited_ready = true;
+    }
+    report.target_exe = Some(target_exe.clone());
+    report.backup_exe = Some(made.backup_exe.clone());
+    report.replaced = true;
 
-        // 6. Relaunch detached with saved launch_args and verify the new PID ticks cleanly.
-        if !opts.no_relaunch && daemon_active && !launch_args.is_empty() {
-            let new_pid = spawn_detached_process(&target_exe, &launch_args)?;
-            report.new_pid = Some(new_pid);
-            let verify_deadline = Instant::now() + Duration::from_secs(15);
-            let mut ticked = false;
-            while Instant::now() < verify_deadline {
-                if let Ok(Some(st)) = read_daemon_status(&opts.status_file)
-                    && Some(st.pid) != report.old_pid
-                    && st.ticks >= 1
-                    && !matches!(st.state.as_str(), "stopped" | "ready_for_swap")
-                {
-                    report.new_pid = Some(st.pid);
-                    if st.version.is_some() {
-                        report.new_version = st.version;
-                    }
-                    ticked = true;
-                    break;
-                }
-                if !gmind_client::process_alive(u64::from(new_pid)) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(250));
-            }
-            if !ticked {
-                anyhow::bail!(
-                    "relaunched {} (pid {new_pid}) did not report ticks within 15s; previous binary preserved at {}",
-                    target_exe.display(),
-                    backup.display()
-                );
-            }
+    // 7. Relaunch detached with saved launch_args and verify the new PID ticks cleanly, or go back.
+    let Some(old) = relaunched else { return Ok(report) };
+    let failure = match launch(&target_exe, &old.launch_args, opts) {
+        Ok((_, Some(new))) => {
+            report.new_pid = Some(new.pid);
+            report.new_version = new.version.or(report.new_version);
             report.relaunched = true;
+            return Ok(report);
         }
+        Ok((mut new, None)) => {
+            new.kill()?;
+            new.wait()?;
+            anyhow::anyhow!("it had not looked at the game after {}s", opts.timeout.as_secs())
+        }
+        Err(failure) => failure,
+    };
+    let old_exe = old.exe_path.as_deref().map_or(target_exe, PathBuf::from);
+    match made.undo().and_then(|()| launch(&old_exe, &old.launch_args, opts)) {
+        // One that has not looked yet either waits for the game, so it stays.
+        Ok((back, looks)) => Err(failure.context(format!(
+            "the new program did not come up, so the old one is back in its place and {} as pid {}",
+            looks.map_or("waits for the game", |_| "flies"),
+            back.id()
+        ))),
+        Err(err) => Err(failure.context(format!(
+            "NO DAEMON FLIES THE SHIP. Start {} by hand: neither the new program came up nor the old one ({err:#})",
+            old_exe.display()
+        ))),
     }
-
-    Ok(report)
 }
 
 /// Health verdict returned by `check_daemon_health` (used by `gmind daemon status --max-stale-s`
@@ -2554,10 +2596,7 @@ pub fn check_daemon_health(
         Some(now.saturating_sub(m_ms) / 1000)
     });
 
-    if matches!(
-        status.state.as_str(),
-        "stopped" | "ready_for_swap" | "idle_done" | "deadman_released"
-    ) {
+    if status.is_over() {
         return DaemonHealth {
             healthy: false,
             reason: format!("daemon is not active (state={})", status.state),
@@ -3143,28 +3182,98 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The files of a folder with what they hold, by their names.
+    fn files(dir: &Path) -> Vec<(String, String)> {
+        let entries = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path());
+        let files = entries.filter(|path| path.is_file());
+        let name = |path: &Path| path.file_name().unwrap().to_str().unwrap().to_owned();
+        let mut files: Vec<_> = files.map(|path| (name(&path), std::fs::read_to_string(&path).unwrap())).collect();
+        files.sort();
+        files
+    }
+
     #[test]
-    fn atomic_replace_binary_creates_backup_and_swaps_contents() {
-        let dir = std::env::temp_dir().join(format!(
-            "gmind_atomic_swap_test_{}",
-            std::process::id()
-        ));
+    fn a_new_program_takes_the_place_of_the_old_one_which_can_come_back() {
+        let dir = std::env::temp_dir().join(format!("gmind_replacement_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let (target, staged) = (dir.join("gmind"), dir.join("staged"));
+        std::fs::write(&target, "v1").unwrap();
+        std::fs::write(&staged, "v2").unwrap();
+        let owned = |(name, text): &(&str, &str)| (name.to_string(), text.to_string());
+        let holds = |files: &[(&str, &str)]| files.iter().map(owned).collect::<Vec<_>>();
+        let (before, after) = (
+            holds(&[("gmind", "v1"), ("staged", "v2")]),
+            holds(&[("gmind", "v2"), ("gmind.bak", "v1"), ("staged", "v2")]),
+        );
 
-        let target = dir.join("gmind-target");
-        let staged = dir.join("gmind-staged");
-        std::fs::write(&target, b"old-binary-v1").unwrap();
-        std::fs::write(&staged, b"new-binary-v2").unwrap();
+        let made = Replacement::make(&staged, &target).unwrap();
+        assert_eq!((files(&dir), &made.backup_exe), (after.clone(), &dir.join("gmind.bak")));
+        made.undo().unwrap();
+        assert_eq!(files(&dir), before);
+        // The next one takes the place of an old backup.
+        Replacement::make(&staged, &target).unwrap();
+        std::fs::write(&target, "v3").unwrap();
+        Replacement::make(&staged, &target).unwrap();
+        assert_eq!(files(&dir), holds(&[("gmind", "v2"), ("gmind.bak", "v3"), ("staged", "v2")]));
 
-        let bak = atomic_replace_binary(&staged, &target).unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), b"new-binary-v2");
-        assert_eq!(std::fs::read(&bak).unwrap(), b"old-binary-v1");
-        assert!(bak.ends_with("gmind-target.bak"));
+        // A folder is as hard to remove as the file of a program that runs on Windows.
+        std::fs::remove_file(dir.join("gmind.bak")).unwrap();
+        std::fs::create_dir(dir.join("gmind.bak")).unwrap();
+        std::fs::write(dir.join("gmind.bak2"), "older").unwrap();
+        std::fs::write(&target, "v1").unwrap();
+        let made = Replacement::make(&staged, &target).unwrap();
+        assert_eq!(files(&dir), holds(&[("gmind", "v2"), ("gmind.bak2", "v1"), ("staged", "v2")]));
+        made.undo().unwrap();
+        assert_eq!(files(&dir), before);
 
-        // Reject replacing a file with itself.
-        assert!(atomic_replace_binary(&target, &target).is_err());
+        // Whatever goes wrong, the old one is in its place.
+        for (new, why) in [(dir.join("missing"), "not found"), (target.clone(), "same file"), (dir.clone(), "copying")] {
+            let refused = Replacement::make(&new, &target).err().unwrap();
+            assert!(format!("{refused:#}").contains(why), "{refused:#}");
+            assert_eq!(files(&dir), before);
+        }
+        let refused = take_place(&dir.join("missing"), &target, &dir.join("aside")).unwrap_err();
+        assert!(format!("{refused:#}").contains("missing"), "{refused:#}");
+        assert_eq!(files(&dir), before);
 
+        // Where there was none, there is none afterwards.
+        std::fs::remove_file(&target).unwrap();
+        Replacement::make(&staged, &target).unwrap().undo().unwrap();
+        assert_eq!(files(&dir), holds(&[("staged", "v2")]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows keeps the file of a program that runs from being removed or overwritten, but not from being renamed.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_is_replaced_while_it_runs_and_while_another_runs_from_its_backup() {
+        let dir = std::env::temp_dir().join(format!("gmind_running_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (target, staged) = (dir.join("gmind.exe"), dir.join("staged.exe"));
+        let ping = Path::new(&std::env::var("SystemRoot").unwrap()).join("System32").join("ping.exe");
+        std::fs::copy(&ping, &target).unwrap();
+        std::fs::copy(&ping, &staged).unwrap();
+        let runs = |exe: &Path| {
+            let mut runs = Command::new(exe);
+            runs.args(["-n", "120", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap()
+        };
+
+        let watcher = runs(&target);
+        let first = Replacement::make(&staged, &target).unwrap();
+        assert_eq!(first.backup_exe, dir.join("gmind.exe.bak"));
+        let daemon = runs(&target);
+        let second = Replacement::make(&staged, &target).unwrap();
+        assert_eq!(second.backup_exe, dir.join("gmind.exe.bak2"));
+        assert!(target.exists() && first.backup_exe.exists());
+        second.undo().unwrap();
+        assert!(target.exists() && !second.backup_exe.exists());
+        for mut process in [watcher, daemon] {
+            assert!(process.try_wait().unwrap().is_none(), "it runs on");
+            process.kill().unwrap();
+            process.wait().unwrap();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

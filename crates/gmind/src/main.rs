@@ -1276,9 +1276,10 @@ enum DaemonCommand {
     /// in flight, flushes `daemon_state.json`, releases the lease, and exits 0 so the binary can
     /// be replaced and relaunched without losing state.
     ///
-    /// Pass `--replace <NEW_BIN>` to wait for exit, atomically replace the live executable (saving
-    /// `<target>.bak` for rollback), and relaunch with the recorded launch arguments; add `--verify`
-    /// to run a read-only live shadow + wire-replay pre-check before touching the running daemon.
+    /// Pass `--replace <NEW_BIN>` to put a new program in the place of the running one (which stays beside it as
+    /// `<target>.bak`), wait for the daemon's exit, and relaunch with the recorded launch arguments; add `--verify`
+    /// to run a read-only live shadow + wire-replay pre-check before touching the running daemon. Whenever that
+    /// fails, the old daemon flies on or is started again.
     Swap {
         /// Control file path (defaults to GMIND_DAEMON_DIR/daemon.control.json).
         #[arg(long)]
@@ -1292,7 +1293,7 @@ enum DaemonCommand {
         /// Block until the daemon reaches `ready_for_swap` and exits (implied by `--replace`).
         #[arg(long)]
         wait: bool,
-        /// Staged new `gmind` binary to atomically install once the daemon exits.
+        /// Staged new `gmind` binary to atomically install.
         #[arg(long, value_name = "PATH")]
         replace: Option<PathBuf>,
         /// Explicit destination executable path to overwrite (defaults to daemon's recorded exe_path).
@@ -1304,7 +1305,8 @@ enum DaemonCommand {
         /// Duration (seconds) of the `--verify` read-only shadow pre-check (default 4 s).
         #[arg(long = "verify-duration-s", default_value_t = 4)]
         verify_duration_s: u64,
-        /// Maximum seconds to wait for `ready_for_swap` and process exit (default 60 s).
+        /// Maximum seconds to wait for `ready_for_swap` and process exit, and then for the new daemon to look at the game
+        /// (default 60 s).
         #[arg(long = "timeout-s", default_value_t = 60)]
         timeout_s: u64,
         /// Replace the binary on disk without relaunching the daemon.

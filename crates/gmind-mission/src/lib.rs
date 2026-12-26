@@ -51,10 +51,9 @@ pub use daemon::{
     DaemonConfig, DaemonControl, DaemonHealth, DaemonReport, DaemonStatus, EventSignals,
     LEASE_HEARTBEAT_MAX_AGE, LIGHT_SECOND_M, LIGHT_YEAR_M, LeaseHeartbeat, MissionCheckpoint,
     PluginHook, ReconnectState, ShadowConfig, ShadowReport, SwapOptions, SwapReport,
-    atomic_replace_binary, check_daemon_health, classify_skills_pipe_event, clear_control_file,
-    default_daemon_dir, execute_daemon_swap, extract_system_security, is_incoming_combat_hit,
-    park_requested, parse_combat_game_message, read_daemon_status, run_shadow_session, spawn_detached_command,
-    spawn_detached_process, stop_requested, summarize_scan_signatures, swap_requested,
+    check_daemon_health, classify_skills_pipe_event, clear_control_file, default_daemon_dir, execute_daemon_swap,
+    extract_system_security, is_incoming_combat_hit, park_requested, parse_combat_game_message, read_daemon_status,
+    run_shadow_session, spawn_detached_command, stop_requested, summarize_scan_signatures, swap_requested,
     verify_staged_binary, write_park_request, write_stop_request, write_swap_request,
 };
 pub use duel::{
