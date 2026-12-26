@@ -11,7 +11,7 @@
 //! of it, or lands near it, and then at any distance. It gives NPC ships an owner, which is one of its factions,
 //! but no speed.
 
-use crate::exec::leap_game::{LeapGame, RAILGUN_ID};
+use crate::exec::leap_game::{LeapGame, RAILGUN_ID, pilot_id};
 use anyhow::{Result, anyhow};
 use ghost_world::shapes::{Vec3, add, dot, norm, scale, sub};
 use ghost_world::track::Course;
@@ -114,6 +114,8 @@ pub(crate) struct Gun {
     pub refusals: usize,
     /// Time and direction of each slug, and the ship's place.
     pub shots: Vec<(f64, Vec3, Vec3)>,
+    /// When each slug left, from where, and its velocity.
+    pub flights: Vec<(f64, Vec3, Vec3)>,
     pub loads: usize,
     /// Time and target of the hits to come.
     pub hits: Vec<(f64, &'static str)>,
@@ -146,6 +148,7 @@ impl Default for Gun {
             jams: 0,
             refusals: 0,
             shots: Vec::new(),
+            flights: Vec::new(),
             loads: 0,
             hits: Vec::new(),
             told: Vec::new(),
@@ -172,7 +175,7 @@ impl LeapGame {
     }
 
     /// Where the NPC or player ship `id` is at `time_s`.
-    fn ship_at(&self, id: &str, time_s: f64) -> Option<Vec3> {
+    pub(crate) fn ship_at(&self, id: &str, time_s: f64) -> Option<Vec3> {
         let npc = self.npcs.iter().find(|npc| npc.id == id && npc.hull > 0.0).map(|npc| npc.at(time_s));
         let player = || self.players.iter().find(|ship| ship.0 == id).map(|ship| add(ship.1, scale(ship.2, time_s)));
         npc.or_else(player)
@@ -194,7 +197,7 @@ impl LeapGame {
             json!({
                 "ball_id": npc.id, "type_name": npc.kind, "name": name, "npc": npc_flag,
                 "distance": norm(sub(npc.at(self.time_s), self.position)) - NPC_RADIUS_M,
-                "owner_id": owner_id, "owner_name": npc.pilot.unwrap_or("Unknown"), "pilot_id": npc.pilot.map(|_| 7),
+                "owner_id": owner_id, "owner_name": npc.pilot.unwrap_or("Unknown"), "pilot_id": npc.pilot.map(pilot_id),
                 "pilot_name": npc.pilot, "resolved": true, "speed": null, "targeting_me": locks, "attacking_me": locks
             })
         })
@@ -213,6 +216,7 @@ impl LeapGame {
         let (muzzle, velocity) = (sub(self.position, scale(self.velocity, self.time_s - gun.leaves_s)), self.velocity);
         let (leaves_s, aim) = (gun.leaves_s, gun.shots.last().unwrap().1);
         let slug = add(scale(aim, 8_000.0), velocity);
+        gun.flights.push((leaves_s, muzzle, slug));
         // A hunter turns while it flies, so that it counts as it flies.
         let hunted = self.fires_at_hunter(muzzle, slug).then(|| self.hunter.as_ref().map(|them| them.name)).flatten();
         let npcs = self.npcs.iter().filter(|npc| npc.hull > 0.0).map(|npc| npc.id);

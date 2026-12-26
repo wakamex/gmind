@@ -2603,7 +2603,7 @@ impl LeapGame {
     }
 }
 
-fn pilot_id(name: &str) -> u64 {
+pub(crate) fn pilot_id(name: &str) -> u64 {
     1_000_000 + name.bytes().map(u64::from).sum::<u64>()
 }
 

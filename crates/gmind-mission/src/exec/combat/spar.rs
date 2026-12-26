@@ -138,12 +138,10 @@ impl Drill<'_> {
             let Some(ways) = self.ways(&sight) else {
                 return Ok("the target is too fast to hit".into());
             };
-            if !line_is_clear(client, sight.ship, &ways, &self.others).await {
-                return Ok("a player ship is near the line of fire".into());
-            }
-            if !line_is_clear(client, sight.ship, &ways, &self.friends).await {
-                self.pass_over(client).await;
-                continue;
+            match self.passes_players(client, &ways).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(why) => return Ok(why),
             }
             let ball_id = self.target.as_ref().map_or(Value::Null, |target| target["ball_id"].clone());
             let in_the_way = blocker(client, &ball_id, norm(sub(sight.target, sight.ship))).await;
