@@ -5,10 +5,11 @@
 //! with `ghost_world::safety_filter`, and selects `BackupPlan` escape trajectories when preempted.
 
 use crate::daemon::is_incoming_combat_hit;
+use crate::duel::DuelPolicy;
 use crate::exec::repair::repaired_in_s;
 use crate::exec::shell::just_inoculated;
 use crate::friends::{Partner, know_tribe, set_friends_apart};
-use crate::group_fire::{self, Arms, Company, Exposure};
+use crate::group_fire::{self, Arms, Company, Exposure, Stronger};
 use crate::overlay::{AvoidZone, LocalOverlay, PilotProfile, PilotThreatAction};
 use crate::raid::{self, Raid, Target};
 use crate::resolve::{add, norm, normalize, parse_vec3, place_told, scale, shades_behind, sub};
@@ -86,6 +87,11 @@ pub struct SafetyLimits {
     pub parked_ok_limit: Option<usize>,
     /// What other players shoot with, mirrored from `LocalOverlay::arms`.
     pub arms: Arc<Arms>,
+    /// The pilot's own odds against other players and their ships, by which `when_attacked = "defend"` in the overlay
+    /// fights back, and the ship leaves [stronger ones](Stronger) on sight.
+    pub duel_policy: Option<Arc<DuelPolicy>>,
+    /// The chance of losing the ship in a whole fight above which it leaves on sight.
+    pub leave_on_sight_above: f64,
     /// Hostile pilot handles mirrored from `LocalOverlay::avoid_pilots` for tiered company checks.
     pub avoid_pilots: Vec<String>,
     /// Tiered pilot profiles mirrored from `LocalOverlay::pilot_profiles`.
@@ -129,6 +135,8 @@ impl Default for SafetyLimits {
             parked_ok: false,
             parked_ok_limit: None,
             arms: Arc::default(),
+            duel_policy: None,
+            leave_on_sight_above: 0.10,
             avoid_pilots: Vec::new(),
             pilot_profiles: Vec::new(),
             indoors: false,
@@ -153,6 +161,9 @@ pub struct ObservedShipSample {
 pub struct NearbyShipSummary {
     pub ball_id: String,
     pub name: String,
+    /// The name of the ship itself, which its pilot gave it.
+    #[serde(skip)]
+    pub ship_name: String,
     /// The character who flies the ship. `None` for a raider and an empty ship, and until the game has told the
     /// pilot's name.
     #[serde(skip)]
@@ -186,6 +197,7 @@ impl NearbyShipSummary {
         Self {
             ball_id: parse_id_string(&entry["ball_id"]).unwrap_or_default(),
             name: pilot.or_else(|| told("name")).unwrap_or_default().to_owned(),
+            ship_name: told("name").unwrap_or_default().to_owned(),
             pilot_id: pilot.and_then(|_| character_id(&entry["pilot_id"])),
             type_name: entry["type_name"].as_str().unwrap_or("").to_owned(),
             npc: entry["npc"].as_bool().unwrap_or(false),
@@ -682,6 +694,9 @@ pub struct SafetySnapshot {
     /// once. `None` where distances decide instead: while the Leap cannot start, when the pilot asked for
     /// more distance than the default, or when nobody is near enough for it to matter.
     pub danger: Option<Exposure>,
+    /// Those of the players in view, however far away, against whose ships this one would lose a fight too often. Nobody
+    /// while it is held in place, as by its Displacement Shield, or when the odds are for a ship with another hull.
+    pub stronger: Vec<Stronger>,
     /// Whether nothing could get the ship away from the players around it, so that it goes on with what
     /// it does until one of them attacks.
     #[serde(default)]
@@ -713,7 +728,7 @@ pub struct SafetySnapshot {
 impl SafetySnapshot {
     /// Notes that nothing could get the ship away, so that no company is a reason to leave.
     pub(crate) fn strand(&mut self) {
-        (self.stranded, self.danger) = (true, None);
+        (self.stranded, self.danger, self.stronger) = (true, None, Vec::new());
     }
 
     /// The same without the ship of `ball_id`, against whom the ship fights a duel. So [`SafetySnapshot::danger`] and
@@ -723,6 +738,7 @@ impl SafetySnapshot {
         for ships in [&mut others.all_players, &mut others.nearby_players, &mut others.aggressors] {
             ships.retain(|ship| ship.ball_id != ball_id);
         }
+        others.stronger.retain(|ship| ship.ball_id != ball_id);
         if !others.stranded {
             others.danger = group_fire(&others, limits);
         }
@@ -1333,7 +1349,8 @@ async fn build_live_world_state_inner(
                 .iter()
                 .any(|n| n.ball_id == p.ball_id);
             let tracked = overlay.is_some_and(|ov| ov.is_tracked_pilot(&p.name));
-            let counts = snapshot.danger.as_ref().is_some_and(|danger| danger.counts(&p.ball_id));
+            let counts = snapshot.danger.as_ref().is_some_and(|danger| danger.counts(&p.ball_id))
+                || snapshot.stronger.iter().any(|ship| ship.ball_id == p.ball_id);
             let is_next = leaves && to_resolve.len() < MAX_BATCH_CALLS;
             if in_nearby || counts || is_next || tracked || p.attacking_me || p.targeting_me {
                 to_resolve.push(p);
@@ -1986,6 +2003,10 @@ pub(crate) fn judge_company(
 ) {
     snapshot.leap_out_mps = leap_out_now(abilities, dock, snapshot.capacitor);
     snapshot.danger = group_fire(snapshot, limits);
+    let is_of_our_hull = |policy: &Arc<DuelPolicy>| (policy.us_hull_hp - snapshot.hull_hp).abs() < 0.5;
+    if limits.duel_policy.as_ref().is_some_and(is_of_our_hull) && !snapshot.cannot_move() {
+        snapshot.stronger = Stronger::among(&snapshot.all_players, limits);
+    }
     snapshot.judge_raiders(limits);
     if limits.indoors || ghost_world::wire::parse_fitted_modules(abilities).stranded {
         snapshot.strand();
@@ -2046,12 +2067,9 @@ fn report_group_fire(client: &mut impl GhostClient, snapshot: &SafetySnapshot) {
         None if snapshot.stranded => ("stranded", json!({})),
         None => ("by_distance", json!({})),
     };
-    let mut who: Vec<&str> = numbers["attackers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|p| p["name"].as_str())
-        .collect();
+    let verdict = if snapshot.stronger.is_empty() { verdict } else { "leave" };
+    let attackers = numbers["attackers"].as_array().into_iter().flatten().filter_map(|p| p["name"].as_str());
+    let mut who: Vec<&str> = attackers.chain(snapshot.stronger.iter().map(|ship| &ship.name[..])).collect();
     who.sort_unstable();
     let mut friends: Vec<&str> = snapshot.friends.iter().map(|ship| ship.name.as_str()).collect();
     friends.sort_unstable();
@@ -2060,6 +2078,9 @@ fn report_group_fire(client: &mut impl GhostClient, snapshot: &SafetySnapshot) {
         _ => format!("{verdict} {} beside {}", who.join(", "), friends.join(", ")),
     };
     let mut record = json!({"verdict": verdict, "friends": friends});
+    if !snapshot.stronger.is_empty() {
+        record["stronger"] = json!(snapshot.stronger);
+    }
     if let (Some(record), Value::Object(numbers)) = (record.as_object_mut(), numbers) {
         record.extend(numbers);
     }
@@ -2079,12 +2100,14 @@ fn report_group_fire(client: &mut impl GhostClient, snapshot: &SafetySnapshot) {
 /// Marks the nearest player to leave behind as hostile when the ship has to leave, which opens the safety
 /// chain and makes the escape Leap away from a laser before anything else, or else [marks the raiders](mark_raid).
 pub(crate) fn mark_group_fire(client: &mut impl GhostClient, world: &mut WorldState, snapshot: &SafetySnapshot) {
-    if let Some(danger) = snapshot.danger.as_ref().filter(|danger| danger.must_leave()) {
-        let nearest = danger.to_leave().next();
-        let nearest = world.nearby_players.iter().find(|p| Some(&p.ball_id) == nearest.map(|n| &n.ball_id));
+    let danger = snapshot.danger.as_ref().filter(|danger| danger.must_leave());
+    let nearest = danger.and_then(|danger| danger.to_leave().next()).map(|player| &player.ball_id);
+    if danger.is_some() || !snapshot.stronger.is_empty() {
+        let nearest = nearest.or(snapshot.stronger.first().map(|ship| &ship.ball_id));
+        let nearest = world.nearby_players.iter().find(|p| Some(&p.ball_id) == nearest);
         world.threats.known_hostile_pos = nearest.map(|p| p.pos);
         world.threats.known_hostile_evade = true;
-        world.threats.leap_first = true;
+        world.threats.leap_first |= danger.is_some();
     }
     mark_raid(client, world, snapshot);
 }
@@ -2255,6 +2278,7 @@ pub fn snapshot_from_values(
         leap_out_mps: None,
         since_landing_s: None,
         danger: None,
+        stronger: Vec::new(),
         stranded: false,
         nearby_players,
         all_players,
@@ -2350,16 +2374,17 @@ pub fn player_refusal_reason(
     ))
 }
 
-/// Why the ship must leave or stay away from the players around it: its [`SafetySnapshot::danger`]
-/// decides, or their distance where that does not. A `stranded` ship cannot.
+/// Why the ship must leave or stay away from the players around it: some are [stronger](SafetySnapshot::stronger), its
+/// [`SafetySnapshot::danger`] says so, or their distance where that does not decide. A `stranded` ship cannot.
 pub(crate) fn company_refusals(snapshot: &SafetySnapshot, limits: &SafetyLimits) -> Vec<String> {
     if snapshot.stranded {
         return Vec::new();
     }
+    let mut reasons: Vec<String> = snapshot.stronger.iter().map(Stronger::reason).collect();
     if let Some(danger) = &snapshot.danger {
-        return danger.must_leave().then(|| danger.reason()).into_iter().collect();
+        reasons.extend(danger.must_leave().then(|| danger.reason()));
+        return reasons;
     }
-    let mut reasons = Vec::new();
     let players = if snapshot.all_players.is_empty() {
         &snapshot.nearby_players
     } else {
@@ -2383,7 +2408,7 @@ pub(crate) fn company_refusals(snapshot: &SafetySnapshot, limits: &SafetyLimits)
         }
     }
     let threatened = players.iter().any(|p| p.attacking_me || p.targeting_me);
-    if !reasons.is_empty() && !threatened && !limits.keep_distance {
+    if reasons.len() > snapshot.stronger.len() && !threatened && !limits.keep_distance {
         reasons.push("the Leap is not ready to get the ship away, so distance decides".into());
     }
     reasons
@@ -2937,6 +2962,7 @@ mod tests {
                 pilot_id: None,
                 ball_id: format!("p-{i}"),
                 name: format!("Stranger {i}"),
+                ship_name: String::new(),
                 type_name: "Reflex".into(),
                 npc: false,
                 distance_m: km * 1_000.0,
@@ -2986,6 +3012,47 @@ mod tests {
             assert!(reason.contains("\"Stranger 0\" 3.0 km"), "{reason}");
             assert!(reason.contains("on 300 hull points"), "{reason}");
             assert!(reason.contains("(100% chance of dying)"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_ship_that_would_win_a_fight_is_a_reason_to_leave_however_far_away_it_is() {
+        let odds = json!({
+            "schema": "ghost.duel_policy.v1",
+            "us_hull_hp": 2_100.0,
+            "ships": {
+                "Hammer": {"pilot": "Smith", "hull": 15_000, "loss_as_flown": 0.4},
+                "Feather": {"pilot": "Smith", "hull": 900, "loss_as_flown": 0.02}
+            }
+        });
+        let policy = Some(Arc::new(DuelPolicy::from_json_str(&odds.to_string()).unwrap()));
+        let limits = SafetyLimits { duel_policy: policy, ..SafetyLimits::default() };
+        let seen = |ship: &str, change: fn(&mut SafetySnapshot)| {
+            let mut snap = among(&[900.0]);
+            (snap.all_players[0].name, snap.all_players[0].ship_name) = ("Smith".into(), ship.into());
+            change(&mut snap);
+            snap
+        };
+        for (case, snap, leaves) in [
+            ("a stronger ship", seen("Hammer", |_| ()), true),
+            ("a weaker one", seen("Feather", |_| ()), false),
+            ("another one of the same pilot", seen("Anvil", |_| ()), true),
+            ("one of another pilot", seen("Anvil", |snap| snap.all_players[0].name = "Stranger".into()), false),
+            ("a friend's", seen("Hammer", |snap| snap.all_players[0].friend = true), false),
+            ("odds for another hull", seen("Hammer", |snap| snap.hull_hp = 3_850.0), false),
+            ("behind a shield", seen("Hammer", |snap| snap.max_speed = Some(0.0)), false),
+        ] {
+            for leap_usable in [true, false] {
+                let mut snap = snap.clone();
+                judge(&mut snap, &limits, leap_usable);
+                for verdict in [evaluate_preflight(&snap, &limits), evaluate_inflight(&snap, 0.0, &limits)] {
+                    assert_eq!(!verdict.is_safe(), leaves, "{case}: {:?}", verdict.reasons());
+                    let why = r#""Smith" (900.0 km) would win a fight against the ship (40% likely)"#;
+                    assert!(!leaves || verdict.reasons() == [why], "{case}: {:?}", verdict.reasons());
+                }
+                let alone = snap.without_opponent("p-0", &limits);
+                assert!(company_refusals(&alone, &limits).is_empty(), "{case}, as the opponent in a duel");
+            }
         }
     }
 
@@ -3202,6 +3269,7 @@ mod tests {
             pilot_id: None,
             ball_id: "p-1".into(),
             name: "Neutral".into(),
+            ship_name: String::new(),
             type_name: "Reflex".into(),
             npc: false,
             distance_m: dist,

@@ -101,6 +101,9 @@ const CHARGES_S: [(f64, f64); 8] = [
 ];
 /// How long the transit of a cast takes.
 pub const TRANSIT_S: f64 = 3.0;
+/// Within this distance the game lists ships. Raiders were still on the list 2,500 km away, and nobody from where a cast
+/// to a far place had begun.
+const LISTS_WITHIN_M: f64 = 1.0e7;
 /// How far from its target a Locus still catches a cast, and how far in front of it the ship then rests.
 const LOCUS_REACH_M: f64 = 1.0e6;
 const LOCUS_FRONT_M: f64 = 5_342.0;
@@ -2085,6 +2088,7 @@ impl LeapGame {
                     ship.as_object_mut().unwrap().extend(nothing.as_object().unwrap().clone());
                 }
                 let far = |ship: &Value| ship["distance"].as_f64().unwrap();
+                ships.retain(|ship| far(ship) < LISTS_WITHIN_M);
                 ships.sort_by(|a, b| far(a).total_cmp(&far(b)));
                 json!({"ships": ships})
             }

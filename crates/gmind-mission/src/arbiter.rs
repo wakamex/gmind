@@ -946,11 +946,13 @@ impl EscapeMode {
                     false,
                 ),
             };
-            // Players who do nothing only interrupt a goal.
+            // Players who do nothing only interrupt a goal, unless one of them would win a fight.
             let raiders_only = world.ws.threats.npc_fire_only;
-            let steps_aside = world.ws.threats.leap_first && !raiders_only && !is_attacked;
+            let is_weaker = !world.snap.stronger.is_empty();
+            let steps_aside = world.ws.threats.leap_first && !raiders_only && !is_attacked && !is_weaker;
             self.stepped_aside |= steps_aside;
-            self.from_someone |= steps_aside || is_attacked || (raiders_only && world.ws.threats.known_hostile_evade);
+            self.from_someone |= steps_aside || is_attacked || is_weaker;
+            self.from_someone |= raiders_only && world.ws.threats.known_hostile_evade;
             let is_recov = options.auto_resume && (!drops_mission || steps_aside);
             if !self.active {
                 self.active = true;
@@ -3273,6 +3275,7 @@ pub(crate) mod tests {
             capacitor_capacity: 250.0,
             fuel: Some(400.0),
             danger: None,
+            stronger: Vec::new(),
             stranded: false,
             nearby_players: Vec::new(),
             all_players: Vec::new(),
@@ -3401,6 +3404,7 @@ pub(crate) mod tests {
             capacitor_capacity: 257.0,
             fuel: Some(400.0),
             danger: None,
+            stronger: Vec::new(),
             stranded: false,
             nearby_players: Vec::new(),
             all_players: Vec::new(),

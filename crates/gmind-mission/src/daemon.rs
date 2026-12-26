@@ -1285,7 +1285,9 @@ impl ContactTracker {
 
             let in_clearance = ship.distance_m <= limits.player_clearance_m;
             let counts = snap.danger.as_ref().is_some_and(|danger| danger.counts(&ship.ball_id));
-            let overlay_action = match &snap.danger {
+            let stronger = snap.stronger.iter().find(|other| other.ball_id == ship.ball_id);
+            let on_sight = stronger.map(|other| PilotThreatAction::Evade { prefer_cast: true, reason: other.reason() });
+            let overlay_action = on_sight.unwrap_or_else(|| match &snap.danger {
                 None if !snap.stranded => overlay.evaluate_pilot_threat(&effective_ship, closing),
                 Some(danger)
                     if self.leaving && danger.to_leave().any(|p| p.ball_id == ship.ball_id) =>
@@ -1310,7 +1312,7 @@ impl ContactTracker {
                     ),
                 },
                 _ => PilotThreatAction::Ignore,
-            };
+            });
 
             let (level, action_taken, prefer_cast, reason, mark_hostile_evade) = match overlay_action
             {
@@ -3487,6 +3489,7 @@ mod tests {
                 pilot_id: None,
                 ball_id: ball_id.into(),
                 name: name.into(),
+                ship_name: String::new(),
                 type_name: "Hull".into(),
                 distance_m: dist,
                 speed_mps: speed,
@@ -3532,6 +3535,7 @@ mod tests {
                 capacitor_capacity: 257.0,
                 fuel: Some(500.0),
                 danger: None,
+                stronger: vec![],
                 stranded: false,
                 nearby_players: vec![ship.clone()],
                 all_players: vec![ship],

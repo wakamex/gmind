@@ -396,12 +396,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
             session.sheet_seen = Some(Instant::now());
         }
         session.apply_overlay();
-        if session.options.duel_policy.is_none()
-            && let Some(path) = &session.duel_policy_path
+        if let Some(path) = &session.duel_policy_path
             && let Ok(policy) = DuelPolicy::load(path)
         {
             session.duel_policy_written = std::fs::metadata(path).and_then(|file| file.modified()).ok();
-            session.options.duel_policy = Some(Arc::new(policy));
+            session.limits.duel_policy = Some(Arc::new(policy));
+            session.apply_overlay();
         }
         if let Some(sink) = &session.options.log {
             let start = json!({
@@ -414,7 +414,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             });
             sink.write("meta", "start", start);
         }
-        if let Some(policy) = session.options.duel_policy.clone() {
+        if let Some(policy) = session.limits.duel_policy.clone() {
             session.log_left_out(&policy);
         }
         session.options.log_decision("mode", json!({"from": "Init", "to": session.logged.mode}));
@@ -660,10 +660,12 @@ impl<'a, G: GhostClient> Session<'a, G> {
                         "schema": policy.schema,
                         "valid_until_utc": policy.valid_until_utc,
                         "pilots": policy.pilots.len(),
+                        "ships": policy.ships.len(),
                     });
                     self.options.log_decision("duel_policy_reloaded", what);
                     self.log_left_out(&policy);
-                    self.options.duel_policy = Some(Arc::new(policy));
+                    self.limits.duel_policy = Some(Arc::new(policy));
+                    self.apply_overlay();
                 }
                 Err(error) => self.options.log_decision("duel_policy_refused", json!({"error": format!("{error:#}")})),
             }
@@ -1140,10 +1142,10 @@ impl<'a, G: GhostClient> Session<'a, G> {
 
     fn assess_duel(&mut self, snap: &SafetySnapshot, ws: &WorldState) -> Option<DuelAssessment> {
         let rule = self.options.overlay.when_attacked;
-        if rule == WhenAttacked::Leave {
+        if rule == WhenAttacked::Leave || !snap.stronger.is_empty() {
             return None;
         }
-        let policy = self.options.duel_policy.as_deref();
+        let policy = self.options.limits.duel_policy.as_deref();
         let Some(mut duel) = assess_live_duel(policy, rule, now_ms(), snap, ws, &self.lens_tracker) else {
             self.fight_draw = None;
             return None;

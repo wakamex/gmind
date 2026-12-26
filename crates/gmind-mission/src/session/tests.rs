@@ -4527,6 +4527,46 @@ async fn moves_that_cannot_be_flown_leave_the_rest_of_the_policy_and_the_fight_t
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_ship_leaves_a_stronger_one_on_sight_and_does_not_fight_it() {
+    const HERE: Vec3 = [501_505.0, 0.0, 0.0];
+    let comes: Change = |game| game.players = vec![("Raider", add(HERE, [0.0, 0.0, 900_000.0]), [0.0; 3])];
+    let attacks: Change = |game| {
+        game.players = vec![("Raider", add(HERE, [0.0, 0.0, 22_000.0]), [0.0; 3])];
+        RAIDER_HITS(game);
+    };
+    // By its odds the ship had better fight than leave once it is attacked.
+    let mut odds: Value = serde_json::from_str(&fight_policy(0.05, 3_600)).unwrap();
+    odds["us_hull_hp"] = json!(2_100.0);
+    odds["ships"] = json!({"Hammer": {"pilot": "Raider", "loss_as_flown": 0.4}, "Feather": {"loss_as_flown": 0.02}});
+    for (tag, ship, rule, change, leaves, fires) in [
+        ("stronger_comes", "Hammer", "", comes, true, false),
+        ("weaker_comes", "Feather", "", comes, false, false),
+        ("stronger_may_stay", "Hammer", "leave_on_sight_above = 0.5", comes, false, false),
+        ("stronger_attacks", "Hammer", "", attacks, true, false),
+        ("weaker_attacks", "Feather", "", attacks, false, true),
+    ] {
+        let beside = temp_dir(&format!("{tag}_odds"));
+        let (policy, overlay) = (beside.join("policy.json"), beside.join("overlay.toml"));
+        std::fs::write(&policy, odds.to_string()).unwrap();
+        let text = format!("when_attacked = \"defend\"\nduel_policy_path = {policy:?}\n{rule}\n");
+        std::fs::write(&overlay, text).unwrap();
+        let mut game = LeapGame::new(HERE, [0.0; 3], 0.0);
+        game.fit_railgun("fire_weapon");
+        game.fit_cast_gear();
+        (game.called, game.later) = (vec![("Raider", ship)], vec![(5.0, change)]);
+        let flight = json!([flight_for(30.0)]).to_string();
+        let (_, log) = watch_game_with(&mut game, tag, 60, Some(&flight), Some(overlay)).await;
+        let left_s: Vec<f64> = escapes(&log).iter().map(|span| span.start).collect();
+        let shots = game.gun.as_ref().unwrap().shots.len();
+        let casts = usize::from(leaves);
+        assert_eq!((game.casts.len(), shots > 0), (casts, fires), "{tag}: left at {left_s:?}, {shots} shots");
+        assert!(!leaves || matches!(left_s[..], [5.0..7.5]), "{tag}: left at {left_s:?}");
+        assert_eq!(named(&log, "mission_done").is_empty(), leaves || fires, "{tag}: {:?}", named(&log, "goal_error"));
+        let _ = std::fs::remove_dir_all(&beside);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn fight_back_leads_its_shots_at_a_moving_attacker_and_loads_the_gun() {
     let mut game = attacked("fire_weapon", [70.0, -40.0, 20.0]);
     // The game answers an order as fast as it does an order to fire, so that the slug leaves as soon after the aim as

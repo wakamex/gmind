@@ -154,6 +154,9 @@ pub struct PlayerVisit {
     /// Whether nothing fitted could get the ship away from them at that moment, so that it stays.
     #[serde(default)]
     pub stranded: bool,
+    /// The highest chance of losing the ship in a whole fight against one of them, where that alone is a reason to leave.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss: Option<f64>,
     /// The first player seen attacking the ship.
     pub attacked_by: Option<String>,
     /// How far a ship that has to leave goes by Leap to be out of everyone's reach. `None` when it leaves the
@@ -220,7 +223,8 @@ impl WireReplayReport {
             Exposure::new(&snap.all_players, &limits.arms, hull_left, leap_out_mps(top_mps))
         });
         let attacker = snap.aggressors.iter().find(|ship| ship.attacking_me && !ship.npc);
-        if danger.attackers.is_empty() && attacker.is_none() {
+        let loss = snap.stronger.iter().map(|ship| ship.loss).reduce(f64::max);
+        if danger.attackers.is_empty() && attacker.is_none() && loss.is_none() {
             return;
         }
         if self.player_visits.last().is_none_or(|v| ts_ms.abs_diff(v.end_ts_ms) > VISIT_GAP_MS) {
@@ -232,6 +236,7 @@ impl WireReplayReport {
                 worst: danger.clone(),
                 leap_assumed,
                 stranded: snap.stranded,
+                loss,
                 attacked_by: None,
                 aside_m: None,
                 beside_rock: None,
@@ -245,11 +250,12 @@ impl WireReplayReport {
             (visit.worst, visit.leap_assumed) = (danger.clone(), leap_assumed);
             visit.stranded = snap.stranded;
         }
-        visit.leaves = !visit.stranded && visit.worst.must_leave();
+        visit.loss = visit.loss.into_iter().chain(loss).reduce(f64::max);
+        visit.leaves = !visit.stranded && visit.worst.must_leave() || visit.loss.is_some();
         if visit.attacked_by.is_none() {
             visit.attacked_by = attacker.map(|ship| ship.label().to_owned());
         }
-        let goes_aside = danger.must_leave() && !snap.stranded && attacker.is_none();
+        let goes_aside = danger.must_leave() && !snap.stranded && attacker.is_none() && loss.is_none();
         if let Some(here) = snap.position.filter(|_| goes_aside && (is_worse || visit.aside_m.is_none())) {
             let mut players = snap.all_players.clone();
             for player in &mut players {
@@ -1039,7 +1045,6 @@ pub fn replay_wire_logs(
     let cal = SafetyCalibration::default();
     let env = RiskEnvelope::default();
     let base_options = RunOptions {
-        duel_policy: config.duel_policy.clone(),
         overlay: Arc::new(LocalOverlay { when_attacked: config.when_attacked, ..LocalOverlay::default() }),
         ..RunOptions::default()
     };
@@ -1487,6 +1492,7 @@ pub fn replay_wire_logs(
 
                     let limits = config.overlay.tighten_limits(SafetyLimits {
                         self_character_id: state.self_character_id,
+                        duel_policy: config.duel_policy.clone(),
                         ..SafetyLimits::default()
                     });
                     let mut snap = snapshot_from_values(ship, temp, shell, vitals, ships, &limits);
@@ -2661,6 +2667,14 @@ mod tests {
         records: impl IntoIterator<Item = Record>,
         times: impl IntoIterator<Item = u64>,
     ) -> WireReplayReport {
+        replayed_by(&WireReplayConfig::default(), records, times)
+    }
+
+    fn replayed_by(
+        config: &WireReplayConfig,
+        records: impl IntoIterator<Item = Record>,
+        times: impl IntoIterator<Item = u64>,
+    ) -> WireReplayReport {
         let lines = records.into_iter().zip(times).map(|((kind, name, mut record), at)| {
             record["v"] = json!(1);
             (record["seq"], record["ts_ms"]) = (json!(at), json!(at * 1_000));
@@ -2673,7 +2687,35 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("records.ndjson");
         std::fs::write(&log, lines.collect::<Vec<_>>().join("\n")).unwrap();
-        replay_wire_logs(&[log], &WireReplayConfig::default()).unwrap()
+        replay_wire_logs(&[log], config).unwrap()
+    }
+
+    #[test]
+    fn a_replay_tells_when_the_ship_would_leave_a_stronger_one_on_sight() {
+        let ships = json!({"Hammer": {"loss_as_flown": 0.4}, "Feather": {"loss_as_flown": 0.02}});
+        let ships = serde_json::from_value(ships).unwrap();
+        let policy = Arc::new(DuelPolicy { ships, ..DuelPolicy::clone(&test_duel_policy()) });
+        let config = WireReplayConfig { duel_policy: Some(policy), ..WireReplayConfig::default() };
+        let gear = ["Torchlighter", "Cast Torch"].map(|name| json!({"name": name, "online": true}));
+        for (name, loss) in [("Hammer", Some(0.4)), ("Feather", None)] {
+            let ship = json!({"ball_id": "s-1", "npc": false, "name": name, "pilot_name": "Smith", "pilot_id": 7,
+                "type_name": "Assembly", "distance": 900_000.0});
+            let ships = poll("list_ships", json!({"ships": [ship]}));
+            let records = alone_in_shade().into_iter().chain([
+                hull_damage(0.0),
+                poll("list_modules", json!({"modules": gear})),
+                poll("list_abilities", json!({"ship_powered": true, "modules": gear})),
+                poll("get_dock_status", json!({"docked": false, "docking_mode": false})),
+                look_from(1),
+                ships,
+                look_from(1),
+            ]);
+            let report = replayed_by(&config, records, 1..);
+            let visits: Vec<_> = report.player_visits.iter().map(|visit| (visit.loss, visit.leaves)).collect();
+            assert_eq!(visits, loss.map(|loss| (Some(loss), true)).into_iter().collect::<Vec<_>>(), "{name}");
+            let left = report.escape_commands_proposed.contains_key("EscapeCast");
+            assert_eq!(left, loss.is_some(), "{name}: {:?}", report.escape_commands_proposed);
+        }
     }
 
     #[test]

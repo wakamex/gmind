@@ -355,6 +355,16 @@ impl PilotDuelPolicy {
     }
 }
 
+/// How a whole fight against another ship ends, as our ship is flown.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShipOdds {
+    /// Who flies it.
+    #[serde(default)]
+    pub pilot: Option<String>,
+    /// The chance that ours is lost, from 0 to 1.
+    pub loss_as_flown: f64,
+}
+
 /// Top-level `ghost.duel_policy.v1` JSON policy loaded by `gmind daemon run` and `gmind replay --wire`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DuelPolicy {
@@ -389,6 +399,9 @@ pub struct DuelPolicy {
     /// policy does not have, or give one a share that is not above 0. They are fought by the rules without moves.
     #[serde(skip)]
     pub refused_moves: BTreeMap<String, String>,
+    /// The odds against single ships, by the names that their pilots gave them.
+    #[serde(default)]
+    pub ships: BTreeMap<String, ShipOdds>,
 }
 
 impl DuelPolicy {
@@ -480,6 +493,18 @@ impl DuelPolicy {
             }
         }
         (&self.default_unknown, None)
+    }
+
+    /// The chance that ours is lost in a whole fight against the ship called `ship` that `pilot` flies: that of this
+    /// ship, or the highest of the pilot's others when the policy does not name it. `None` when it names neither.
+    pub(crate) fn loss_to(&self, ship: &str, pilot: &str) -> Option<f64> {
+        let pilot = normalize_attacker_name(pilot);
+        let is_theirs = |odds: &&ShipOdds| {
+            let name = odds.pilot.as_deref().map(normalize_attacker_name);
+            !is_unknown_attacker_label(&pilot) && name.is_some_and(|name| name.eq_ignore_ascii_case(&pilot))
+        };
+        let others = || self.ships.values().filter(is_theirs).map(|odds| odds.loss_as_flown).reduce(f64::max);
+        self.ships.get(ship).map(|odds| odds.loss_as_flown).or_else(others)
     }
 
     /// Returns the lens prior for a pilot policy, falling back to `lens_model.prior`.
@@ -1162,6 +1187,27 @@ mod tests {
             }
         });
         DuelPolicy::from_json_str(&raw.to_string()).unwrap()
+    }
+
+    #[test]
+    fn a_ship_that_the_policy_does_not_name_counts_by_the_worst_of_its_pilots_others() {
+        let ships = json!({
+            "Hammer": {"pilot": "Smith", "hull": 15_000, "loss_as_flown": 0.4},
+            "Feather": {"pilot": "Smith", "loss_as_flown": 0.02},
+            "Drifter": {"loss_as_flown": 0.7}
+        });
+        let policy = DuelPolicy { ships: serde_json::from_value(ships).unwrap(), ..sample_policy() };
+        for (ship, pilot, loss) in [
+            ("Hammer", "Smith", Some(0.4)),
+            ("Feather", "Smith", Some(0.02)),
+            ("Feather", "Stranger", Some(0.02)),
+            ("Anvil", "Smith", Some(0.4)),
+            ("", "SMITH [TRIBE]", Some(0.4)),
+            ("Anvil", "Stranger", None),
+            ("Anvil", "", None),
+        ] {
+            assert_eq!(policy.loss_to(ship, pilot), loss, "{ship:?} of {pilot:?}");
+        }
     }
 
     #[test]

@@ -3685,6 +3685,7 @@ fn cmd_overlay(action: OverlayCommand) -> Result<()> {
                             "keep_distance": effective.keep_distance,
                             "cast_clearance_m": effective.cast_clearance_m,
                             "weapon_reach_m": effective.weapon_reach_m,
+                            "leave_on_sight_above": effective.leave_on_sight_above,
                             "max_shell_injuries": effective.max_shell_injuries,
                             "overheat_margin_k": effective.overheat_margin_k,
                         },
@@ -3701,11 +3702,12 @@ fn cmd_overlay(action: OverlayCommand) -> Result<()> {
             );
             println!(
                 "Effective tightened limits: player_clearance={:.0} m ({}), cast_clearance={:.0} m, \
-                 weapon_reach={:.0} m, max_shell={:.1}, overheat_margin={:.1} K",
+                 weapon_reach={:.0} m, leave_on_sight_above={}, max_shell={:.1}, overheat_margin={:.1} K",
                 effective.player_clearance_m,
                 if effective.keep_distance { "at all times" } else { "while the Leap is not ready" },
                 effective.cast_clearance_m,
                 effective.weapon_reach_m,
+                effective.leave_on_sight_above,
                 effective.max_shell_injuries,
                 effective.overheat_margin_k
             );
@@ -3899,8 +3901,9 @@ fn cmd_replay(
             for v in visits {
                 let start_s = v.start_ts_ms / 1_000;
                 let who = Some(v.worst.who()).filter(|who| !who.is_empty());
+                let would_lose = v.loss.map(|loss| format!(", would win a fight {:.0}% of the time", 100.0 * loss));
                 println!(
-                    "  {} {:02}:{:02}:{:02} UTC {:>5.1} min {:>4.0}% {} {}{}",
+                    "  {} {:02}:{:02}:{:02} UTC {:>5.1} min {:>4.0}% {} {}{}{}",
                     v.file,
                     start_s / 3_600 % 24,
                     start_s / 60 % 60,
@@ -3915,6 +3918,7 @@ fn cmd_replay(
                         (false, true) => "stay* ",
                     },
                     who.as_deref().unwrap_or("nobody in time"),
+                    would_lose.unwrap_or_default(),
                     v.attacked_by.as_ref().map(|by| format!(", attacked by \"{by}\"")).unwrap_or_default(),
                 );
                 if let Some(aside_m) = v.aside_m {

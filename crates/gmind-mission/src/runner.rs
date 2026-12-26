@@ -4,7 +4,6 @@
 use crate::arbiter::{ActiveGoal, Outcome, StackWatch, mission_to_active_goal};
 use crate::daemon::{EventSignals, LeaseHeartbeat};
 use crate::dry_run::preview;
-use crate::duel::DuelPolicy;
 use crate::exec::beam::Faces;
 use crate::exec::cast::execute_cast;
 use crate::exec::combat::FightTrack;
@@ -117,9 +116,6 @@ pub struct RunOptions {
     pub is_fleeing: bool,
     /// The ships that the cast of this step has to take along, by their names or those of their pilots.
     pub along: Vec<String>,
-    /// Optional local `ghost.duel_policy.v1` uncertainty-band duel policy, by which `when_attacked = "defend"` in the
-    /// overlay fights back.
-    pub duel_policy: Option<Arc<DuelPolicy>>,
     /// Where the beam last hit each rock. Runs with clones of the same options share it.
     pub faces: Arc<Faces>,
     /// Where the ship last saw each rock from, shared in the same way.
@@ -167,7 +163,6 @@ impl Default for RunOptions {
             exempt_from_bingo: false,
             is_fleeing: false,
             along: Vec::new(),
-            duel_policy: None,
             faces: Arc::default(),
             rocks_seen: Arc::default(),
             no_shade: Arc::default(),

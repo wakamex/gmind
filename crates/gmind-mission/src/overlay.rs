@@ -148,6 +148,10 @@ pub struct LocalOverlay {
     /// A larger distance than the default from which an attacker counts, before any shot has hit the ship.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_weapon_reach_m: Option<f64>,
+    /// The chance of losing the ship in a whole fight, by the `ships` of the duel policy, above which it leaves another
+    /// ship as soon as it sees it: 0.1 by default, and at 1 it leaves none for that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leave_on_sight_above: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_shell_injuries: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -239,7 +243,7 @@ impl LocalOverlay {
     }
 
     /// Applies the overlay to `base` limits. Can only tighten limits, never loosen them, but for the pilots it calls
-    /// friends.
+    /// friends and `leave_on_sight_above`.
     pub fn tighten_limits(&self, mut base: SafetyLimits) -> SafetyLimits {
         if let Some(clearance) = self.min_player_clearance_m
             && clearance.is_finite()
@@ -256,6 +260,11 @@ impl LocalOverlay {
             && reach.is_finite()
         {
             base.weapon_reach_m = base.weapon_reach_m.max(reach);
+        }
+        if let Some(chance) = self.leave_on_sight_above
+            && (0.0..=1.0).contains(&chance)
+        {
+            base.leave_on_sight_above = chance;
         }
         if let Some(shell) = self.max_shell_injuries
             && shell.is_finite()
@@ -563,12 +572,13 @@ pub fn save_overlay_to(path: &Path, overlay: &LocalOverlay) -> Result<()> {
 pub fn starter_overlay_toml() -> &'static str {
     "# Local private gmind overlay (never shared or touched by mission import).\n\
      # This file can only tighten compiled safety limits, never loosen them, except that the pilots\n\
-     # it calls friends are no danger until they attack.\n\
+     # it calls friends are no danger until they attack, and for leave_on_sight_above.\n\
      \n\
      # A larger distance than this also counts while the Leap could get the ship away.\n\
      # min_player_clearance_m = 25000.0\n\
      # min_cast_clearance_m = 2500.0\n\
      # min_weapon_reach_m = 100000.0\n\
+     # leave_on_sight_above = 0.1\n\
      # max_shell_injuries = 30.0\n\
      # min_overheat_margin_k = 50.0\n\
      \n\
@@ -671,6 +681,10 @@ radius_m = 25000.0
             let overlay: LocalOverlay = toml::from_str(&format!("min_weapon_reach_m = {asked}")).unwrap();
             assert_eq!(overlay.tighten_limits(SafetyLimits::default()).weapon_reach_m, reach_m, "{asked}");
         }
+        for (asked, above) in [("0.25", 0.25), ("0.0", 0.0), ("1", 1.0), ("25", 0.1), ("-1", 0.1), ("nan", 0.1)] {
+            let overlay: LocalOverlay = toml::from_str(&format!("leave_on_sight_above = {asked}")).unwrap();
+            assert_eq!(overlay.tighten_limits(SafetyLimits::default()).leave_on_sight_above, above, "{asked}");
+        }
 
         let hit = overlay.check_destination(30000001, [12_200.0, 0.0, 0.0]);
         assert!(hit.unwrap().contains("Known Camp"));
@@ -720,6 +734,7 @@ cast_ability = "casts"
             pilot_id: None,
             ball_id: "p".into(),
             name: name.into(),
+            ship_name: String::new(),
             type_name: "Reflex".into(),
             npc: false,
             distance_m: dist,

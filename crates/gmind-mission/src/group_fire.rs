@@ -23,7 +23,7 @@
 
 use crate::duel::{CuttingLens, LensDistribution};
 use crate::guard::LASER_KILL_RANGE_M;
-use crate::safety::NearbyShipSummary;
+use crate::safety::{NearbyShipSummary, SafetyLimits};
 use anyhow::{Context, Result};
 use ghost_world::shapes::{Sphere, Vec3, add, norm, normalize, scale, sub};
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,37 @@ use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::path::Path;
 use std::sync::Arc;
+
+/// Another ship that ours would lose a whole fight against too often, by the odds in the pilot's own duel policy. It is
+/// a reason to leave from the moment the game names it, however far away it is and before it has done anything.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Stronger {
+    pub ball_id: String,
+    pub name: String,
+    pub distance_m: f64,
+    /// The chance that ours is lost.
+    pub loss: f64,
+}
+
+impl Stronger {
+    /// Those among `players` who are no friends and against whom the ship is lost more often than `limits` allow, the
+    /// nearest first.
+    pub(crate) fn among(players: &[NearbyShipSummary], limits: &SafetyLimits) -> Vec<Self> {
+        let Some(policy) = &limits.duel_policy else { return Vec::new() };
+        let odds = |ship: &NearbyShipSummary| {
+            let loss = policy.loss_to(&ship.ship_name, &ship.name).filter(|loss| *loss > limits.leave_on_sight_above)?;
+            Some(Self { ball_id: ship.ball_id.clone(), name: ship.label().into(), distance_m: ship.distance_m, loss })
+        };
+        let mut stronger: Vec<_> = players.iter().filter(|ship| !ship.friend).filter_map(odds).collect();
+        stronger.sort_by(|a, b| a.distance_m.total_cmp(&b.distance_m));
+        stronger
+    }
+
+    pub(crate) fn reason(&self) -> String {
+        let (name, km, percent) = (&self.name, self.distance_m / 1_000.0, 100.0 * self.loss);
+        format!("\"{name}\" ({km:.1} km) would win a fight against the ship ({percent:.0}% likely)")
+    }
+}
 
 /// From the first hit until the ship acts: hits arrive as events, which end every wait.
 pub(crate) const REACT_S: f64 = 1.0;
