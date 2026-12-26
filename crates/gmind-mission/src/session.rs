@@ -1494,7 +1494,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 "auto-refuel bays ({fuel_kg:.0} kg < {FUEL_GUARD_LOW_KG:.0} kg; {cargo_kg:.0} kg fuel in cargo)"
             );
             let step = Box::new(Step::Refuel { amount: None, fuel_type: None, floor_kg: None, to_kg: None });
-            tick.orders.push(order(ShipCommand::ExecuteStep { step, known_wrecks: Vec::new() }, why));
+            tick.orders.push(order(ShipCommand::ExecuteStep { step, known_wrecks: Vec::new(), drill_reach_m: None }, why));
             let what = json!({"action": "refuel", "fuel_kg": fuel_kg, "cargo_fuel_kg": cargo_kg});
             self.options.log_decision("fuel_guard", what);
         }

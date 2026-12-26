@@ -762,7 +762,7 @@ where
         .with_context(|| format!("no object matching {label} within {:.0} km", max_distance_m / 1000.0))
 }
 
-fn object_ball_id(value: &Value) -> Option<String> {
+pub(crate) fn object_ball_id(value: &Value) -> Option<String> {
     value["ball_id"]
         .as_str()
         .map(str::to_owned)

@@ -173,6 +173,9 @@ pub enum ShipCommand {
         step: Box<Step>,
         /// The wrecks that a round leaves out.
         known_wrecks: Vec<String>,
+        /// How far the targets of the `kite_drill` that comes after the step may be.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drill_reach_m: Option<f64>,
     },
 }
 
@@ -742,6 +745,7 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                 command: ShipCommand::ExecuteStep {
                     step,
                     known_wrecks: next.as_ref().map(|next| next.known.clone()).unwrap_or_default(),
+                    drill_reach_m: None,
                 },
                 reason,
             }])
@@ -752,7 +756,23 @@ fn tick_goal_kind(goal_id: &str, priority: u8, kind: &mut GoalKind, world: &Arbi
                     GoalTick::Done => {
                         *cursor += 1;
                     }
-                    other => return other,
+                    mut other => {
+                        // A travel before a drill is over once its target is within the drill's reach.
+                        let then = steps.get(*cursor + 1);
+                        let is_step = matches!(steps[*cursor], GoalKind::DelegatedStep { .. });
+                        if let (true, GoalTick::Propose(proposals)) = (is_step, &mut other) {
+                            let reach_m = match then {
+                                Some(GoalKind::DelegatedStep { step, .. }) => step.drill_reach_m(),
+                                _ => None,
+                            };
+                            for proposal in proposals {
+                                if let ShipCommand::ExecuteStep { drill_reach_m, .. } = &mut proposal.command {
+                                    *drill_reach_m = reach_m;
+                                }
+                            }
+                        }
+                        return other;
+                    }
                 }
             }
             GoalTick::Done
@@ -1723,8 +1743,9 @@ pub(crate) async fn execute_arbiter_command(
                 .await;
             client.call("activate_module", json!({"module_id": weapon_module_id})).await
         }
-        ShipCommand::ExecuteStep { step, known_wrecks } => {
-            let options = RunOptions { known_wrecks: known_wrecks.clone(), ..options.clone() };
+        ShipCommand::ExecuteStep { step, known_wrecks, drill_reach_m } => {
+            let (known_wrecks, drill_reach_m) = (known_wrecks.clone(), *drill_reach_m);
+            let options = RunOptions { known_wrecks, drill_reach_m, ..options.clone() };
             fly_step(client, step, baseline_hull_damage, options).await
         }
     }
@@ -2485,6 +2506,23 @@ pub(crate) mod tests {
             let wants = format!("{:?}", goal.tick(&world));
             assert!(wants.starts_with(wanted), "in {system} at {internal_k} K: {wants}");
         }
+    }
+
+    #[test]
+    fn a_step_that_comes_before_a_drill_is_told_how_far_the_drill_reaches() {
+        let world = world_of(ship_at_rest());
+        let reach_m = |steps: &str| match goal_of(steps).tick(&world) {
+            GoalTick::Propose(proposals) => match &proposals[0].command {
+                ShipCommand::ExecuteStep { drill_reach_m, .. } => *drill_reach_m,
+                command => panic!("{command:?}"),
+            },
+            told => panic!("{told:?}"),
+        };
+        let travel = r#"{"do": "travel", "target": {"type": "Frail Mycena"}, "gap": 10000}"#;
+        assert_eq!(reach_m(&format!(r#"[{travel}, {{"do": "kite_drill", "max_range_m": 20000}}]"#)), Some(20_000.0));
+        assert_eq!(reach_m(&format!(r#"[{travel}, {{"do": "kite_drill"}}]"#)), Some(43_000.0));
+        assert_eq!(reach_m(&format!(r#"[{travel}, {{"do": "wreck_round"}}]"#)), None);
+        assert_eq!(reach_m(&format!("[{travel}]")), None);
     }
 
     #[test]

@@ -699,6 +699,14 @@ impl Step {
         }
     }
 
+    /// How far the targets of a `kite_drill` may be: its `max_range_m`, or 43 km.
+    pub fn drill_reach_m(&self) -> Option<f64> {
+        match self {
+            Step::KiteDrill { max_range_m, .. } => Some(max_range_m.unwrap_or(crate::exec::combat::DRILL_MAX_RANGE_M)),
+            _ => None,
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Step::Travel { .. } => "travel",

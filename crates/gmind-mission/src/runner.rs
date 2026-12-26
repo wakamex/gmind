@@ -13,7 +13,7 @@ use crate::exec::dock::{FuelWanted, docked, execute_refuel, is_full_hold_error, 
 use crate::exec::fit::{
     execute_install, execute_install_exterior, execute_rename_ship, execute_set_module_online,
 };
-use crate::exec::flight::{Destination, fly_object_guarded};
+use crate::exec::flight::{Destination, fly_into_drill_reach, fly_object_guarded};
 use crate::exec::gun_power::GunPower;
 use crate::exec::harvest::RocksSeen;
 use crate::exec::home::execute_go_home;
@@ -128,6 +128,9 @@ pub struct RunOptions {
     pub no_shade: Arc<NoShade>,
     /// The wrecks that a round leaves out, because one before it has been to them.
     pub known_wrecks: Vec<String>,
+    /// How far the targets of the `kite_drill` that comes after the step under way may be. A travel to a ship that the
+    /// game lists is over once that ship is within this reach and no Leap drives ours.
+    pub drill_reach_m: Option<f64>,
     /// How far the step under way has come, shared by its tries.
     pub progress: Arc<Progress>,
     /// Where fight-back has seen the ship it shoots at, shared in the same way.
@@ -169,6 +172,7 @@ impl Default for RunOptions {
             rocks_seen: Arc::default(),
             no_shade: Arc::default(),
             known_wrecks: Vec::new(),
+            drill_reach_m: None,
             progress: Arc::default(),
             fight_track: Arc::default(),
             gun_power: Arc::default(),
@@ -380,6 +384,7 @@ pub(crate) async fn run_steps(
     for (idx, MissionStep { step, .. }) in steps.iter().enumerate() {
         let mut options = RunOptions { progress: Arc::default(), ..options.clone() };
         options.limits.indoors = step.is_indoors();
+        options.drill_reach_m = steps.get(idx + 1).and_then(|next| next.step.drill_reach_m());
         let detail = Box::pin(execute_step(client, step, preflight.hull_damage, &options)).await?;
         let (mission, step, status) = (String::new(), step.kind().into(), "ok".into());
         done.push(StepOutcome { mission, index: idx, step, status, detail });
@@ -435,15 +440,18 @@ pub(crate) async fn execute_step(
             } else {
                 let mut ctx = ExecContext::new(baseline_hull_damage, options);
                 on_heap(|| check_place(client, Destination::Object(&resolved.ball_id), &mut ctx)).await?;
-                let arrival = on_heap(|| fly_object_guarded(
-                    client,
-                    &resolved.ball_id,
-                    gap.unwrap_or(OBJECT_GAP_M),
-                    baseline_hull_damage,
-                    options,
-                ))
-                .await?;
-                ensure_arrived(client).await?;
+                let (ball_id, gap_m) = (&resolved.ball_id, gap.unwrap_or(OBJECT_GAP_M));
+                let arrival = match options.drill_reach_m {
+                    Some(reach_m) => {
+                        on_heap(|| fly_into_drill_reach(client, ball_id, gap_m, reach_m, baseline_hull_damage, options)).await?
+                    }
+                    None => {
+                        let arrival = on_heap(|| fly_object_guarded(client, ball_id, gap_m, baseline_hull_damage, options));
+                        let arrival = arrival.await?;
+                        ensure_arrived(client).await?;
+                        arrival
+                    }
+                };
                 json!({
                     "target_ball_id": resolved.ball_id,
                     "target_type": resolved.type_name,
@@ -942,6 +950,7 @@ pub(crate) async fn execute_step(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::exec::gun_game::Npc;
     use crate::exec::leap_game::{LeapGame, THEIRS};
     use crate::resolve::{add, norm, sub};
     use crate::step::parse_mission_str;
@@ -1066,6 +1075,34 @@ pub(crate) mod tests {
         let mut game = LeapGame::new(here, ROCK, 60.0);
         (game.rock, game.sunny_k) = (Some((ROCK, 1_000.0)), 200.0);
         game
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_travel_to_a_ship_before_a_drill_ends_within_the_drills_reach_once_no_leap_drives_the_ship() {
+        let travel = r#"{"do": "travel", "target": "4242", "gap": 10000.0}"#;
+        let drill = r#"{"do": "kite_drill", "types": ["Caird"], "max_range_m": 20000.0}"#;
+        let mut flown = Vec::new();
+        for (from_m, then) in [(60_000.0, None), (60_000.0, Some(drill)), (21_000.0, None), (21_000.0, Some(drill))] {
+            let mut game = LeapGame::new([ROCK[0] - from_m, 0.0, 0.0], ROCK, 0.0);
+            // A Frail Mycena that the game has listed since before the travel.
+            let feral = Npc { seen_s: Some(-10.0), ..Npc::new("4242", "Frail Mycena", ROCK) };
+            (game.npcs, game.sunny_k) = (vec![feral], 200.0);
+            let steps = then.map_or(format!("[{travel}]"), |then| format!("[{travel}, {then}]"));
+            let _ = run_steps(&mut game, &parse_mission_str(&steps).unwrap(), &RunOptions::default()).await;
+            flown.push((norm(sub(ROCK, game.position)), game.flown_from.len()));
+        }
+        // From 60 km the Leap ends near 10 km, and before a drill no flight on the engines follows it. From 21 km the ship
+        // goes on its engines all the way: to 10 km alone, and to 500 m inside the reach before a drill.
+        let [(alone_m, alone), (drilled_m, drilled), (near_m, _), (near_drilled_m, _)] = flown[..] else { panic!() };
+        assert!((9_900.0..10_200.0).contains(&alone_m) && (9_900.0..10_200.0).contains(&drilled_m), "{flown:?}");
+        assert_eq!(drilled + 1, alone, "{flown:?}");
+        assert!((9_900.0..10_100.0).contains(&near_m) && (19_400.0..19_600.0).contains(&near_drilled_m), "{flown:?}");
+        // A rock is no ship, and a travel to it goes all the way also before a drill.
+        let mut game = beside_a_rock([0.6, 0.0, 0.8], 60_000.0);
+        let fly = format!(r#"[{{"do": "travel", "target": {{"category": "Asteroid"}}, "gap": 300.0}}, {drill}]"#);
+        let _ = run_steps(&mut game, &parse_mission_str(&fly).unwrap(), &RunOptions::default()).await;
+        let left_m = norm(sub(ROCK, game.position)) - 1_000.0;
+        assert!((left_m - 300.0).abs() < 60.0, "{left_m:.0} m left");
     }
 
     #[tokio::test(start_paused = true)]
