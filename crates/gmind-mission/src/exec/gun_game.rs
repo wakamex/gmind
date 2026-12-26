@@ -116,6 +116,8 @@ pub(crate) struct Gun {
     pub shots: Vec<(f64, Vec3, Vec3)>,
     /// When each slug left, from where, and its velocity.
     pub flights: Vec<(f64, Vec3, Vec3)>,
+    /// What the capacitor held right after each slug.
+    pub left_mj: Vec<f64>,
     pub loads: usize,
     /// Time and target of the hits to come.
     pub hits: Vec<(f64, &'static str)>,
@@ -149,6 +151,7 @@ impl Default for Gun {
             refusals: 0,
             shots: Vec::new(),
             flights: Vec::new(),
+            left_mj: Vec::new(),
             loads: 0,
             hits: Vec::new(),
             told: Vec::new(),
@@ -427,6 +430,7 @@ impl LeapGame {
                     return Some(Ok(json!({"issued": true})));
                 }
                 self.capacitor_mj -= SLUG_MJ;
+                gun.left_mj.push(self.capacitor_mj);
                 gun.loaded -= 1;
                 gun.empty_s = (gun.loaded == 0).then_some(gun.starts_s);
                 gun.shots.push((now_s, aim, self.position));

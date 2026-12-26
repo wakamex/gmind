@@ -4619,6 +4619,19 @@ async fn fight_back_looks_at_its_target_between_the_ticks_on_a_connection_of_its
 }
 
 #[tokio::test(start_paused = true)]
+async fn fight_back_fires_a_second_gun_only_while_the_capacitor_holds_the_leap_away_after_its_slug() {
+    // 95 MJ hold two slugs of 30 MJ, but not the 40 MJ of the Leap away after the second.
+    let mut game = attacked("fire_weapon", [0.0; 3]);
+    (game.order_s, game.capacitor_mj) = (0.02, 95.0);
+    game.gun.as_mut().unwrap().loaded = 20;
+    game.second_gun = Some(Gun { id: SECOND_RAILGUN_ID, online_s: 0.0, loaded: 20, ..Gun::default() });
+    watch_fight(&mut game, "capacitor", 3_600, 30).await;
+    let left = |gun: &Option<Gun>| gun.as_ref().unwrap().left_mj.clone();
+    let left = [left(&game.gun), left(&game.second_gun)].concat();
+    assert!(!left.is_empty() && left.iter().all(|mj| *mj >= 40.0), "{left:?}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn fight_back_fires_every_online_gun_of_the_aimed_ones_name_each_at_its_own_pace() {
     // Two guns that cycle in 3.8 and 4.5 s, as two Railguns did.
     let mut game = attacked("fire_weapon", [0.0; 3]);

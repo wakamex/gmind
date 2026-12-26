@@ -1731,7 +1731,7 @@ pub(crate) async fn execute_arbiter_command(
             target_ball_id,
             weapon_module_id,
         } if world.fitted_weapon_aimed => {
-            shoot_back(client, weapon_module_id, target_ball_id, fight_moves(world), options).await
+            shoot_back(client, weapon_module_id, target_ball_id, fight_moves(world), world.snap.capacitor, options).await
         }
         ShipCommand::EngageTarget {
             target_ball_id,

@@ -3027,14 +3027,16 @@ impl FightTrack {
 
 /// One look of fight-back at the ship `target`, with the gun `module_id` that the pilot aims and every other gun of its
 /// name that is online, so that each fires at its own pace. Each that can fire, once the course of the target is known,
-/// fires with a lead, unless another player's ship is near the way of its slug or something stands in it. It loads an
-/// empty gun from the hold, and fails when none can fire for good, unpowered or with nothing left to fire, which ends
-/// the fight.
+/// fires with a lead, unless another player's ship is near the way of its slug or something stands in it, and only while
+/// the capacitor that the daemon read at this tick, `capacitor_mj`, holds its slug and after it the Leap away, so that
+/// two at once take 100 MJ. It loads an empty gun from the hold, and fails when none can fire for good, unpowered or
+/// with nothing left to fire, which ends the fight.
 pub(crate) async fn shoot_back(
     client: &mut impl GhostClient,
     module_id: &Value,
     target: &str,
     moves: Option<FightMoves>,
+    mut capacitor_mj: f64,
     options: &RunOptions,
 ) -> Result<Value> {
     let kept = || options.fight_track.track.lock().expect("nothing panics while holding it");
@@ -3067,10 +3069,17 @@ pub(crate) async fn shoot_back(
         } else if cycles(gun) {
             Some("cooldown".to_owned())
         } else {
-            why_held_up(&abilities, gun)
+            // A slug takes 30 MJ, and after the last one the capacitor still has to hold the Leap that gets the ship away.
+            let short = capacitor_mj < SHOT_MIN_CAP_MJ;
+            why_held_up(&abilities, gun).or_else(|| short.then(|| "capacitor".to_owned()))
         };
         match fire_back(client, gun, why.as_deref(), target, sight.as_ref(), options).await {
-            Ok(answer) => guns.push(answer),
+            Ok(answer) => {
+                if answer["fired"] == true {
+                    capacitor_mj -= SLUG_MJ;
+                }
+                guns.push(answer);
+            }
             Err(err) => failed = failed.or(Some(err)),
         }
     }
@@ -3108,7 +3117,7 @@ async fn fire_back(
     match why {
         None => {}
         // It fires again once its cycle is over, or the Leap.
-        Some(why @ ("cooldown" | "active" | "leaping")) => return not_now(why),
+        Some(why @ ("cooldown" | "active" | "leaping" | "capacitor")) => return not_now(why),
         Some("empty") => {
             if was_loading || load(client, module_id).await.context("the gun is out of charges")? {
                 loading().push(module_id.clone());
