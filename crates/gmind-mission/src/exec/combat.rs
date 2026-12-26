@@ -652,6 +652,12 @@ struct Drill<'a> {
     kills: u32,
     /// The targets that it destroyed, by ball id.
     killed: Vec<Value>,
+    /// The targets that its slugs hit, each with when the last of those slugs was fired and where it met the target.
+    last_hits: Vec<(Value, u64, Vec3)>,
+    /// When the drill last read which ships the game lists, and the targets in reach that it listed before and no
+    /// longer lists, which the drill has yet to look into.
+    listed_at: Option<Instant>,
+    dropped: Vec<Value>,
     damage: f64,
     /// The most damage that one shot did.
     hardest: f64,
@@ -742,6 +748,9 @@ pub async fn execute_kite_drill(
         misses: 0,
         kills: 0,
         killed: Vec::new(),
+        last_hits: Vec::new(),
+        listed_at: None,
+        dropped: Vec::new(),
         damage: 0.0,
         hardest: 0.0,
     };
@@ -946,6 +955,23 @@ impl Drill<'_> {
                 },
                 None => sight,
             };
+            // The game answers a look at a ship that it has removed with where that ship was, but lists it no more. A drill
+            // that has not read the list within a look, as during a Leap across, reads it again and fires at no target that
+            // the game no longer lists.
+            let sight = if self.listed_at.is_none_or(|at| at.elapsed() >= LOOK) {
+                let aimed_at = self.target.as_ref().map(|target| target["ball_id"].clone());
+                self.look(client, ctx).await?;
+                if self.yields_to.is_some() || self.target.as_ref().map(|target| &target["ball_id"]) != aimed_at.as_ref() {
+                    continue;
+                }
+                // The ship has moved on meanwhile, fast after a Leap.
+                match self.sight(client).await.filter(|sight| sight.course.is_some()) {
+                    Some(sight) => sight,
+                    None => continue,
+                }
+            } else {
+                sight
+            };
             let Some(ways) = self.ways(&sight) else {
                 let why = if sight.course.is_some() { "the target is too fast to hit" } else { "the target's course is not known" };
                 return Ok(why.into());
@@ -1022,6 +1048,7 @@ impl Drill<'_> {
                     return Ok(None);
                 }
             }
+            self.credit_late_kills(pending, ctx);
             let held_up = self.held_up(client).await;
             switching.resize(self.weapons.len(), false);
             // The game's message of a hit names no slug, so two slugs at one target that get there within the time it
@@ -1214,6 +1241,14 @@ impl Drill<'_> {
         self.snapshot = Some(snap);
 
         recall(client, &mut ships);
+        // A target that the game no longer lists may have been destroyed by a slug that the drill has judged already.
+        if let Some(now) = ships["ships"].as_array() {
+            let reach_m = self.params.max_range_m;
+            let lists = |ship: &&Value| now.iter().any(|listed| listed["ball_id"] == ship["ball_id"]);
+            let gone: Vec<Value> = self.raiders.iter().filter(|ship| within(ship, reach_m) && !lists(ship)).cloned().collect();
+            self.dropped.extend(gone);
+            self.listed_at = Some(Instant::now());
+        }
         let listed = ships["ships"].as_array().cloned().unwrap_or_default();
         // In a spar the ship of the target's pilot is no stranger, but only the one that they agreed for is a target.
         let is_target = |ship: &Value| match &self.params.spar {
@@ -2012,6 +2047,61 @@ impl Drill<'_> {
         named && (is_guard || ship_type_label(ship).is_some_and(|kind| self.wants_kind(kind)))
     }
 
+    /// Counts `target` among the drill's kills, with where its wreck should be, `at`.
+    fn count_kill(&mut self, target: &Value, at: Vec3) {
+        let ball_id = &target["ball_id"];
+        let kind = ship_type_label(target).unwrap_or_default();
+        let dealt: f64 = self.bursts.iter().filter(|burst| burst.ball_id == *ball_id).flat_map(|burst| &burst.damage).sum();
+        let most = self.destroyed_by.entry(kind.to_owned()).or_default();
+        *most = most.max(dealt);
+        if let Some(left) = self.still_wanted.iter_mut().find(|(wanted, _)| wanted.eq_ignore_ascii_case(kind)) {
+            *left.1 = left.1.saturating_sub(1);
+        }
+        // The drill goes on to the next target, wherever that is. Its last look may still list this one, which the game no
+        // longer knows, and that would keep the drill from its own wreck.
+        self.tried_moving_up.clear();
+        self.guards.retain(|guard| guard != ball_id);
+        self.raiders.retain(|ship| ship["ball_id"] != *ball_id);
+        self.kills += 1;
+        self.killed.push(ball_id.clone());
+        if self.params.loot_kills {
+            let (ball_id, type_name) = (ball_id.clone(), target["type_name"].clone());
+            self.unlooted.push(Kill { ball_id, type_name, at });
+        }
+    }
+
+    /// Counts among the kills each target that the drill's slugs hit and that the game stopped listing while it was in
+    /// reach. The game lists a ship that a slug destroyed for a while longer, so the drill may have judged that slug before
+    /// it knew. The last slug that hit the target takes the kill: its `drill_shot` says so where the drill has not logged
+    /// it yet, and a `drill_kill` record names its `fired_ms` otherwise.
+    fn credit_late_kills(&mut self, pending: &mut [Shot], ctx: &ExecContext<'_>) {
+        let mut undecided = Vec::new();
+        for target in std::mem::take(&mut self.dropped) {
+            let ball_id = &target["ball_id"];
+            // A slug of which the drill does not know yet what it did may be the one that destroyed it.
+            if pending.iter().any(|shot| shot.outcome.is_none() && shot.target["ball_id"] == *ball_id) {
+                undecided.push(target);
+                continue;
+            }
+            let Some(&(_, fired_ms, at)) = self.last_hits.iter().find(|(id, ..)| id == ball_id) else {
+                continue;
+            };
+            if self.killed.contains(ball_id) {
+                continue;
+            }
+            let shot = pending.iter_mut().find(|shot| shot.at_ms == fired_ms && shot.target["ball_id"] == *ball_id);
+            match shot.and_then(|shot| shot.outcome.as_mut()) {
+                Some(record) => record["kill"] = json!(true),
+                None => {
+                    let record = json!({"target_ball_id": ball_id, "target_type": ship_type_label(&target), "fired_ms": fired_ms});
+                    ctx.options.log_decision("drill_kill", record);
+                }
+            }
+            self.count_kill(&target, at);
+        }
+        self.dropped = undecided;
+    }
+
     /// Whether the slugs on their way to `ship` should destroy it, by the most damage that destroyed one of its kind and
     /// what the hits on its kind did on average, as the drill saw both. A target that took more than that already is
     /// tougher than those, and only what is known of it counts.
@@ -2084,7 +2174,6 @@ impl Drill<'_> {
         self.shots += 1;
         self.hits += usize::from(hit);
         self.misses += usize::from(known && !hit);
-        self.kills += u32::from(kill);
         self.damage += damage;
         self.hardest = self.hardest.max(damage);
         if self.bursts.last().is_none_or(|burst| burst.ball_id != *ball_id || burst.leaps != shot.leaps) {
@@ -2099,6 +2188,10 @@ impl Drill<'_> {
         // Where the slug was to meet the target, which is where a target that it destroys leaves its wreck.
         let meets_s = (shot.at - looked).as_secs_f64() + shot.flight_s;
         let meets_at = course.map_or(target, |course| course.place_after(meets_s));
+        if hit {
+            self.last_hits.retain(|(id, ..)| id != ball_id);
+            self.last_hits.push((ball_id.clone(), shot.at_ms, meets_at));
+        }
         let target_velocity = course.map(|course| course.velocity);
         // Where the target was when the slug got there, as the drill saw it, and how far that was from the slug's way.
         let seen = shot.seen.or_else(|| self.track.place_at(ball_id, shot.arrives()));
@@ -2114,23 +2207,7 @@ impl Drill<'_> {
             self.unmet = Some((ball_id.clone(), unmet));
         }
         if kill {
-            let kind = ship_type_label(&shot.target).unwrap_or_default();
-            let dealt: f64 = self.bursts.iter().filter(|burst| burst.ball_id == *ball_id).flat_map(|burst| &burst.damage).sum();
-            let most = self.destroyed_by.entry(kind.to_owned()).or_default();
-            *most = most.max(dealt);
-            if let Some(left) = self.still_wanted.iter_mut().find(|(wanted, _)| wanted.eq_ignore_ascii_case(kind)) {
-                *left.1 = left.1.saturating_sub(1);
-            }
-            // The drill goes on to the next target, wherever that is. Its last look may still list this one, which the
-            // game no longer knows, and that would keep the drill from its own wreck.
-            self.tried_moving_up.clear();
-            self.guards.retain(|guard| guard != ball_id);
-            self.raiders.retain(|ship| ship["ball_id"] != *ball_id);
-            self.killed.push(ball_id.clone());
-            if self.params.loot_kills {
-                let (ball_id, type_name) = (ball_id.clone(), shot.target["type_name"].clone());
-                self.unlooted.push(Kill { ball_id, type_name, at: meets_at });
-            }
+            self.count_kill(&shot.target, meets_at);
         }
         shot.outcome = Some(json!({
             "shot": self.shots,
@@ -4021,6 +4098,53 @@ mod tests {
         let why = "it moves up only where it leaps back from a close target, as hop_trigger_m or min_range_m asks unless \
                    leap_backoff is false";
         assert_eq!(decisions(&log, "drill_cannot_move_up"), [&json!({"why": why, "targets": 2})]);
+    }
+
+    /// Two targets some 14 km away, which one slug destroys each and the game lists for `dying_s` after that slug.
+    fn dying(game: &mut LeapGame, dying_s: f64) {
+        for npc in &mut game.npcs {
+            (npc.hull, npc.dying_s) = (100.0, dying_s);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_fires_no_slug_at_a_target_that_the_game_stopped_listing_during_its_leap_across() {
+        // The first flies on at 25 m/s for 2 s after the slug that destroys it, as a Frail Mycena did, and the game then
+        // answers a look at it with where it was last. The drill leaps across the line meanwhile, and the second gun is
+        // ready when the Leap is over, but the drill has not read the list since it aimed the first slug.
+        let mut game = two_guns(&[[0.0, 14_000.0, 0.0], [2_000.0, 14_000.0, 0.0]]);
+        dying(&mut game, 0.5);
+        (game.npcs[0].velocity, game.npcs[0].dying_s) = ([25.0, 0.0, 0.0], 2.0);
+        // The game takes an order as fast as an order to fire, so that the slug leaves as soon after the aim as in the
+        // game.
+        game.order_s = 0.02;
+        let fields = json!({"max_shots": 3, "max_kills": 2, "cross_mps": 1_250.0, "max_ship_mps": 1_500.0});
+        let (out, shots) = drill(&mut game, fields, RunOptions::default()).await;
+        let out = out.unwrap();
+        let targets: Vec<_> = shots.iter().map(|shot| (shot["target_ball_id"].clone(), shot["kill"].clone())).collect();
+        assert_eq!(targets, [(json!("npc-1"), json!(true)), (json!("npc-2"), json!(true))], "{out}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drill_counts_a_kill_that_the_game_shows_only_after_the_drill_has_judged_the_slug() {
+        // The game tells of each hit 0.2 s after it and lists the target for 1 s more, which is all before the gun is ready.
+        let mut game = range(&[[0.0, 14_000.0, 0.0], [2_000.0, 14_000.0, 0.0]]);
+        dying(&mut game, 1.0);
+        let (out, shots, log) = drill_and_log(&mut game, json!({"max_shots": 4, "max_kills": 2}), RunOptions::default()).await;
+        let out = out.unwrap();
+        assert_eq!((&out["kills"], &out["shots_fired"]), (&json!(2), &json!(2)), "{out}");
+        assert!(shots.iter().all(|shot| shot["kill"] == true), "{shots:?}");
+        assert!(decisions(&log, "drill_kill").is_empty());
+        // Listed until after the drill has logged the slug, the target may take another, and the kill goes to the one
+        // that hit.
+        let mut game = range(&[[0.0, 14_000.0, 0.0]]);
+        dying(&mut game, 3.0);
+        let (out, shots, log) = drill_and_log(&mut game, json!({"max_shots": 4, "max_kills": 1}), RunOptions::default()).await;
+        let out = out.unwrap();
+        assert_eq!((&out["kills"], &shots[0]["hit"], &shots[0]["kill"]), (&json!(1), &json!(true), &json!(false)), "{out}");
+        assert!(shots[1..].iter().all(|shot| shot["kill"] != true), "{shots:?}");
+        let kill = json!({"target_ball_id": "npc-1", "target_type": "Frail Mycena", "fired_ms": shots[0]["fired_ms"]});
+        assert_eq!(decisions(&log, "drill_kill"), [&kill]);
     }
 
     #[tokio::test(start_paused = true)]

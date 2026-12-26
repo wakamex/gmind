@@ -46,6 +46,11 @@ pub(crate) struct Npc {
     /// How far it swings to each side of its course, back and forth every 6.3 s.
     pub swing: Vec3,
     pub hull: f64,
+    /// How long the game still lists it after a slug destroyed it, while it flies on, by default not at all. Two Frail
+    /// Mycenas took 0.4 and 2.6 s. Its wreck is there from the slug on.
+    pub dying_s: f64,
+    /// When the game stopped listing it, after a slug destroyed it. A look at it still answers, with where it was then.
+    pub removed_s: Option<f64>,
     /// When it locks the ship.
     pub locks_s: f64,
     /// When it first came within the distance at which the game lists it.
@@ -58,7 +63,13 @@ impl Npc {
     pub fn new(id: &'static str, kind: &'static str, from: Vec3) -> Self {
         let still = [0.0; 3];
         let (hull, locks_s) = (1_000.0, f64::INFINITY);
-        Self { id, kind, from, velocity: still, turns: still, swing: still, hull, locks_s, seen_s: None, pilot: None }
+        let (dying_s, removed_s) = (0.0, None);
+        Self { id, kind, from, velocity: still, turns: still, swing: still, hull, dying_s, removed_s, locks_s, seen_s: None, pilot: None }
+    }
+
+    /// Whether the game lists it at `time_s`, as it does until a while after a slug destroyed it.
+    fn is_listed(&self, time_s: f64) -> bool {
+        self.hull > 0.0 || self.removed_s.is_some_and(|removed_s| time_s < removed_s)
     }
 
     fn at(&self, time_s: f64) -> Vec3 {
@@ -169,14 +180,15 @@ impl LeapGame {
 
     /// Place and radius of an NPC ship.
     pub(crate) fn npc_ball(&self, id: &str) -> Option<(Vec3, f64)> {
-        let npc = self.npcs.iter().find(|npc| npc.id == id && npc.hull > 0.0)?;
-        Some((npc.at(self.time_s), NPC_RADIUS_M))
+        let npc = self.npcs.iter().find(|npc| npc.id == id)?;
+        let at_s = npc.removed_s.map_or(self.time_s, |removed_s| removed_s.min(self.time_s));
+        Some((npc.at(at_s), NPC_RADIUS_M))
     }
 
     pub(crate) fn npcs_listed(&self) -> impl Iterator<Item = Value> {
         let (now_s, landed_s) = (self.time_s, self.landed_s);
         let listed = move |npc: &&Npc| npc.seen_s.is_some_and(|seen_s| now_s >= seen_s.max(landed_s) + NPCS_LISTED_S);
-        self.npcs.iter().filter(move |npc| npc.hull > 0.0 && listed(npc)).map(|npc| {
+        self.npcs.iter().filter(move |npc| npc.is_listed(now_s) && listed(npc)).map(|npc| {
             let locks = self.time_s >= npc.locks_s;
             let (npc_flag, name, owner_id) = (npc.pilot.is_none(), npc.pilot.unwrap_or(""), npc.pilot.map_or(500_021, |_| 7));
             json!({
@@ -238,6 +250,7 @@ impl LeapGame {
                     let was_whole = npc.hull > 0.0;
                     npc.hull -= gun.damage;
                     if was_whole && npc.hull <= 0.0 {
+                        npc.removed_s = Some(at + npc.dying_s);
                         let wreck: &'static str = Box::leak(format!("wreck-of-{}", npc.id).into_boxed_str());
                         self.wrecks.push((wreck, "Wreck", npc.at(at)));
                     }

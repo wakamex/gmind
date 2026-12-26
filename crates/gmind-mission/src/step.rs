@@ -423,7 +423,11 @@ pub enum Step {
         /// `mixed_with` when that one was fired (its `fired_ms`): the hit, damage and kill of the two may be swapped.
         /// Slugs on their way that should destroy a target, by what destroyed one of its kind before, leave it to them:
         /// the next goes to another target, and with none that the drill would still want then, it waits for what they
-        /// do. A Railgun when unset.
+        /// do. The game lists a ship that a slug destroyed for a while more, and answers a look at it with where it was
+        /// once it lists it no longer. A target that the drill's slugs hit and that the game stops listing while it is in
+        /// reach counts as destroyed by the last of them: its `drill_shot` says `kill`, or where that is logged already, a
+        /// `drill_kill` record names its `fired_ms`. Before a slug leaves, the drill reads the list again when its last
+        /// reading is older than a second, and fires at no target that the game no longer lists. A Railgun when unset.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         weapon: Option<ModuleTarget>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
