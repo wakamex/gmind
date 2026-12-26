@@ -1889,6 +1889,29 @@ async fn what_cannot_go_on_beside_a_step_goes_before_the_next_one() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn fuel_below_the_reserve_is_told_once_until_there_was_enough_again() {
+    let (mut game, _) = game_at_rest();
+    let has: [Change; 4] = [
+        |game| game.fuel_kg = 810.0,
+        |game| game.fuel_kg = 790.0,
+        |game| (game.fuel_kg, game.hold_kg) = (780.0, 100.0),
+        |game| game.hold_kg = 0.0,
+    ];
+    game.later = [10.0, 80.0, 150.0, 220.0].into_iter().zip(has).collect();
+    let dir = temp_dir("reserve_low");
+    let overlay = dir.join("overlay.toml");
+    std::fs::write(&overlay, "[fuel]\nreserve_kg = 800.0\n").unwrap();
+    let told = dir.join("told");
+    std::fs::write(dir.join("hook"), format!("reserve_low=tee -a {}", told.display())).unwrap();
+    let (_, log) = Box::pin(watch_session(&mut game, &dir, 300, Some(overlay))).await.unwrap();
+    let told = std::fs::read_to_string(told).unwrap_or_default().matches(r#""event":"reserve_low""#).count();
+    let _ = std::fs::remove_dir_all(&dir);
+    let has_kg: Vec<_> = named(&log, "reserve_low").iter().map(|low| low["total_fuel_kg"].as_f64()).collect();
+    assert_eq!((has_kg, named(&log, "fuel_low").len()), (vec![Some(790.0), Some(780.0)], 0));
+    assert_eq!(told, if cfg!(unix) { 2 } else { 0 }, "what the hook is told");
+}
+
 /// The client would hold back the order that ends the Leap until the game has refuelled the ship.
 #[tokio::test(start_paused = true)]
 async fn the_daemon_does_not_refuel_during_a_leap_of_its_own() {

@@ -60,7 +60,7 @@ pub(crate) const ORDER: &str = "order";
 const STATE: [&str; 6] =
     ["get_flight_input", "get_shell_status", "get_ship_state", "get_temperature", "get_vitals", "list_ships"];
 /// What happens to the ship, and what gmind decides. Messages of the game's chat are not among it.
-const NEWS: [&str; 44] = [
+const NEWS: [&str; 45] = [
     "arbiter",
     "attacked_by",
     "cast_arrived",
@@ -95,6 +95,7 @@ const NEWS: [&str; 44] = [
     "not_home",
     "raid",
     "repair",
+    "reserve_low",
     "rock_left_out",
     "round_done",
     "scan_event",

@@ -42,6 +42,8 @@ pub const MIN_LOADABLE_FUEL_STACK_KG: f64 = 1.0;
 pub const DEFAULT_PER_CAST_FUEL_KG: f64 = 170.0;
 /// Default one-escape-cast reserve (kg) held above the trip-home estimate.
 pub const DEFAULT_ESCAPE_CAST_RESERVE_KG: f64 = 200.0;
+/// Fuel aboard (kg), with what can be made of the hold, below which `reserve_low` is told by default.
+pub const DEFAULT_RESERVE_KG: f64 = 2_000.0;
 /// Default return casts to reach home when already in `home_system_id` (1 cast to hideout).
 pub const DEFAULT_HOME_RETURN_CASTS_IN_HOME: u32 = 1;
 /// Default return casts to reach home from an away solar system when not otherwise known.
@@ -92,6 +94,10 @@ pub struct FuelPolicy {
     /// One emergency escape-cast fuel reserve (kg, default 200 kg).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escape_reserve_kg: Option<f64>,
+    /// So much fuel (kg, default 2,000 kg) the ship should have in its tank and its hold, with what can be made of the
+    /// hold. `reserve_low` tells once when it has less.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve_kg: Option<f64>,
     /// Fallback per-cast fuel estimate (kg, default 170 kg) used when a live quote is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub per_cast_fuel_kg: Option<f64>,
@@ -117,6 +123,10 @@ impl FuelPolicy {
         self.escape_reserve_kg
             .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(DEFAULT_ESCAPE_CAST_RESERVE_KG)
+    }
+
+    pub fn effective_reserve_kg(&self) -> f64 {
+        self.reserve_kg.unwrap_or(DEFAULT_RESERVE_KG)
     }
 
     pub fn effective_auto_print(&self) -> bool {

@@ -282,7 +282,8 @@ struct FuelWatch {
     print: Option<(String, u64)>,
     logged: Option<Instant>,
     was_below_bingo: Option<bool>,
-    low_reported: bool,
+    /// Whether it was below the reserve, and too low for the way home or a cast.
+    was_low: [bool; 2],
 }
 
 /// What a tick has seen, and the orders that come of it.
@@ -1583,7 +1584,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
     }
 
     /// Logs the fuel every few minutes and when it falls below what the way home takes. Of that, or of less than the next
-    /// cast takes, it tells the hooks once.
+    /// cast takes, it tells the hooks once, and so it does of less than the reserve.
     fn log_headroom(&mut self, headroom: &FuelHeadroom) {
         let watch = &mut self.ship.fuel;
         let is_due = watch.was_below_bingo != Some(headroom.below_bingo)
@@ -1592,8 +1593,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
             (watch.logged, watch.was_below_bingo) = (Some(Instant::now()), Some(headroom.below_bingo));
             self.options.log_decision("fuel_headroom", json!(headroom));
         }
-        let is_low = headroom.below_bingo || headroom.total_fuel_kg < FUEL_CAST_RESERVE_KG;
-        if is_low && !watch.low_reported {
+        let reserve_kg = self.options.overlay.fuel.effective_reserve_kg();
+        let has_kg = headroom.total_fuel_kg;
+        let is_low = [has_kg < reserve_kg, headroom.below_bingo || has_kg < FUEL_CAST_RESERVE_KG];
+        let was_low = std::mem::replace(&mut watch.was_low, is_low);
+        let told = [
+            ("reserve_low", "ready and producible fuel together are below the reserve"),
+            ("fuel_low", "total ready + producible fuel headroom below trip-home bingo floor"),
+        ];
+        for (_, (event, reason)) in told.into_iter().enumerate().filter(|(i, _)| is_low[*i] && !was_low[*i]) {
             let payload = json!({
                 "fuel_kg": headroom.bay_fuel_kg,
                 "cargo_fuel_kg": headroom.cargo_dfuel_kg,
@@ -1602,15 +1610,15 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 "total_fuel_kg": headroom.total_fuel_kg,
                 "trip_home_kg": headroom.trip_home_kg,
                 "escape_reserve_kg": headroom.escape_reserve_kg,
+                "reserve_kg": reserve_kg,
                 "bingo_floor_kg": headroom.bingo_floor_kg,
                 "total_casts": headroom.total_casts,
                 "casts_above_bingo": headroom.casts_above_bingo,
-                "reason": "total ready + producible fuel headroom below trip-home bingo floor",
+                "reason": reason,
             });
-            self.options.log_decision("fuel_low", payload.clone());
-            self.tell_hooks("fuel_low", &payload);
+            self.options.log_decision(event, payload.clone());
+            self.tell_hooks(event, &payload);
         }
-        self.ship.fuel.low_reported = is_low;
     }
 
     /// Collects the fuel that the Emergency Printer has made, or starts the next print of it.
