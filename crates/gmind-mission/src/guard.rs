@@ -6,6 +6,7 @@ use crate::exec::dock::{FuelWanted, execute_refuel};
 use crate::exec::escape::Interrupted;
 use crate::exec::nav::NoWay;
 use crate::exec::pace::{Patience, up_to};
+use crate::exec::unseen::seen_lately;
 use crate::group_fire::{Company, all_round};
 use crate::resolve::parse_vec3;
 use crate::runner::RunOptions;
@@ -28,6 +29,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::time::Instant;
 
 /// Minimum distance (m) considered safely off-grid for fallback `cast_away` destinations.
 const FAR_M: f64 = 1.0e9;
@@ -626,11 +628,18 @@ pub async fn cast_to_cold_space(
             }
         }
         if quote_is_clean(&quote, true) {
+            let begins = Instant::now();
             match execute_escape_cast(client, req, options).await {
                 Err(err) if err.to_string().contains(CAST_WAY_BLOCKED) => continue,
                 cast => cast?,
             }
             record_recent_escape_point(pt);
+            if ring_idx < COLD_SPACE_RING_DISTANCES_M.len()
+                && let Some(kept) = client.kept()
+            {
+                // Somebody who sees the ship vanish needs as long for the same cast as it did itself.
+                kept.empty_place = Some((Instant::now(), Instant::now() + begins.elapsed()));
+            }
             return Ok(pt);
         }
         // If this distance ring crosses the system edge or carries miss/Caustics risk, skip the
@@ -708,6 +717,10 @@ pub async fn cast_away(
     }
     stale_shades.sort_by(|a, b| norm(sub(*b, state.pos)).total_cmp(&norm(sub(*a, state.pos))));
     fresh_shades.extend(stale_shades);
+    if seen_lately(client).is_some() {
+        // Home comes last, since somebody could follow the ship there.
+        fresh_shades.sort_by_key(|shade| options.overlay.fuel.is_at_home_point(0, Some(*shade)));
+    }
     for pt in fresh_shades.into_iter().take(10) {
         let distance = norm(sub(pt, state.pos));
         let req = json!({"target_id": 0, "x": pt[0], "y": pt[1], "z": pt[2], "distance": distance});

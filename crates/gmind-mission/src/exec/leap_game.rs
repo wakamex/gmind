@@ -699,6 +699,8 @@ pub(crate) struct LeapGame {
     pub then: Option<(f64, Box<dyn FnOnce()>)>,
     /// What else changes in the game, and when.
     pub later: Changes,
+    /// How long after each of the next landings of the ship a "Follower" comes down 40 km beside it.
+    pub followed_after_s: VecDeque<f64>,
     /// Other objects, those named after a rock being more rocks: id, centre and radius. Events that are still
     /// to come.
     pub others: Vec<(&'static str, Vec3, f64)>,
@@ -1015,6 +1017,7 @@ impl LeapGame {
             stop_file: None,
             then: None,
             later: Vec::new(),
+            followed_after_s: VecDeque::new(),
             others: Vec::new(),
             news: Vec::new(),
             hits: Vec::new(),
@@ -1810,6 +1813,12 @@ impl LeapGame {
                 (unit.ends_s, unit.is_on) = (None, false);
             }
             self.laid.hulls.retain(|(_, distance_m)| distance_m + HULL_M < RING_M);
+            if let Some(after_s) = self.followed_after_s.pop_front() {
+                let comes: Change = |game| {
+                    game.players.push(("Follower", add(game.position, [0.0, 40_000.0, 0.0]), [0.0; 3]));
+                };
+                self.later.push((self.time_s + after_s, comes));
+            }
             if self.time_s < self.lost_s {
                 let ends = if short_m > 0.0 { "broke" } else { "arrived" };
                 let outcome = if caught.is_some() { "locus" } else { self.laid.fails.unwrap_or(ends) };

@@ -38,6 +38,7 @@ pub(crate) mod repair;
 pub(crate) mod route;
 pub(crate) mod shade;
 pub(crate) mod shell;
+pub(crate) mod unseen;
 pub mod wreck;
 pub mod weave;
 pub mod wreck_clock;

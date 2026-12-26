@@ -1835,6 +1835,11 @@ async fn see_surroundings(
     client.set_harmless(snap.harmless(limits));
     know_tribe(client, &snap).await;
     set_friends_apart(client, &mut snap, limits);
+    if snap.all_players.iter().any(|ship| !ship.friend)
+        && let Some(kept) = client.kept()
+    {
+        kept.stranger = Some(Instant::now());
+    }
     if let Some((abilities, dock)) = known {
         judge_company(&mut snap, limits, abilities, dock);
     } else if raiders_are_deadly || !snap.all_players.is_empty() {

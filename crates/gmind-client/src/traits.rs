@@ -74,6 +74,10 @@ pub struct Kept {
     pub tribe: Option<(Instant, HashSet<u64>)>,
     /// When the pilot last took a Psyche Inoculation.
     pub inoculated: Option<Instant>,
+    /// When a player who is no friend was last in view.
+    pub stranger: Option<Instant>,
+    /// When the ship last landed at an empty place far away, and by when somebody who cast after it would be there too.
+    pub empty_place: Option<(Instant, Instant)>,
 }
 
 /// Minimal async client interface shared between live `Client` and offline test clients.

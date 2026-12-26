@@ -14,6 +14,7 @@ use crate::exec::nav::{
 use crate::exec::pace::{FIRST_OBJECT, Patience, SOON, Trend, due_in, up_to, wait_for};
 use crate::exec::shell::look_after;
 use crate::exec::route::coast_down;
+use crate::exec::unseen::{SEEN, goes_home, leads_home, lose_others};
 use crate::exec::wreck::{DEFAULT_CAST_OVER_M, own_objects};
 use crate::fuel::{check_bingo_fuel_for_cast, compute_fuel_headroom};
 use crate::group_fire::chance_to_die_by;
@@ -131,7 +132,8 @@ pub(crate) async fn execute_cast(
 
 /// Casts to the goal, or to a place 20 or 50 km beside a `point` to which the way is blocked. It tells that place as
 /// `beside`, and how far short of it a cast came down that broke near its end as `short_m`, and leaves the rest of the
-/// way to the caller. Flies aside first when another ship is too near or would come along.
+/// way to the caller. Flies aside first when another ship is too near or would come along, and goes home by [an empty
+/// place](lose_others) when a stranger could follow it.
 pub(crate) async fn cast_near(
     client: &mut impl GhostClient,
     gate_to: Option<&str>,
@@ -146,17 +148,29 @@ pub(crate) async fn cast_near(
     let mut left = Vec::new();
     let mut via = None;
     loop {
-        let cast = on_heap(|| execute_cast_depth(
-            client,
-            gate_to,
-            point,
-            target_id,
-            do_refuel,
-            baseline_hull_damage,
-            options,
-            0,
-        ));
+        let cast = async {
+            let home = point.filter(|_| goes_home(point, options));
+            if let Some(home) = home
+                && !on_heap(|| lose_others(client, home, &mut ctx)).await?
+            {
+                let straight = RunOptions { goes_straight: true, ..options.clone() };
+                let hull_damage = baseline_hull_damage;
+                return on_heap(|| cast_near(client, None, point, None, do_refuel, hull_damage, &straight)).await;
+            }
+            on_heap(|| execute_cast_depth(
+                client,
+                gate_to,
+                point,
+                target_id,
+                do_refuel,
+                baseline_hull_damage,
+                options,
+                0,
+            ))
+            .await
+        };
         let err = match (cast.await, via) {
+            (Err(err), _) if err.to_string().contains(SEEN) => continue,
             (Err(err), None) => err,
             (Ok(mut cast), Some(via)) => {
                 cast["legs"] = json!(cast["legs"].as_u64().unwrap_or(1) + 1);
@@ -289,8 +303,7 @@ async fn execute_cast_depth(
         if dist < MULTIHOP_LEAP_MIN_M && options.along.is_empty() {
             return on_heap(|| fly_instead_of_cast(client, p, dist, baseline_hull_damage, options)).await;
         }
-        let args = json!({"target_id": 0, "x": p[0], "y": p[1], "z": p[2], "distance": dist});
-        (args, Some(p), dist, "point".to_owned())
+        (hop(here, p), Some(p), dist, "point".to_owned())
     } else if let Some(tid) = target_id {
         (json!({"target_id": tid}), None, 0.0, format!("target_id:{tid}"))
     } else {
@@ -395,13 +408,7 @@ async fn execute_cast_depth(
                     (here[1] + p[1]) * 0.5,
                     (here[2] + p[2]) * 0.5,
                 ];
-                let mid_dist = norm(sub(mid, here));
-                let mid_quote = client
-                    .call(
-                        "get_cast_quote",
-                        json!({"target_id": 0, "x": mid[0], "y": mid[1], "z": mid[2], "distance": mid_dist}),
-                    )
-                    .await?;
+                let mid_quote = client.call("get_cast_quote", hop(here, mid)).await?;
                 let mid_parsed =
                     parse_cast_quote(&mid_quote).context("malformed midpoint get_cast_quote reply")?;
                 let orig_risk = parsed
@@ -645,9 +652,7 @@ fn breaks(quote: &Value) -> bool {
 /// Whether a cast from `here` to `place` would probably break, when the game quotes one. It quotes the way to any place,
 /// and with a plot the line on which the cast will fly. Either may be the only one to say that it breaks.
 async fn would_break(client: &mut impl GhostClient, here: Vec3, place: Vec3) -> Option<bool> {
-    let args = json!({
-        "target_id": 0, "x": place[0], "y": place[1], "z": place[2], "distance": norm(sub(place, here)),
-    });
+    let args = hop(here, place);
     let quote = client.call("get_cast_quote", args.clone()).await.unwrap_or_default();
     if parse_cast_quote(&quote)?.may_break() {
         return Some(true);
@@ -1088,6 +1093,11 @@ pub(crate) async fn landing_failure(client: &mut impl GhostClient, landed: &Cast
     (!ours).then(|| format!("{CAUGHT_BY_OTHERS}: {reason}"))
 }
 
+/// The arguments for the quote and the plot of a cast from `here` to a point.
+pub(crate) fn hop(here: Vec3, to: Vec3) -> Value {
+    json!({"target_id": 0, "x": to[0], "y": to[1], "z": to[2], "distance": norm(sub(to, here))})
+}
+
 /// How far short of its goal the cast to `label` over `distance_m` came down, when it broke so near to it that a Leap
 /// covers the rest sooner than another cast. `None` when it did not break. Fails when it broke farther off, or when
 /// someone else's Locus caught it.
@@ -1166,6 +1176,7 @@ async fn commit_and_land_cast(
     let prior_arrival = plot.prior_arrival.as_ref();
     let planned_distance_m = args["distance"].as_f64().filter(|&d| d > 0.0).or(plot.distance_m);
     let target_id = args["target_id"].as_u64().filter(|&id| id > 0);
+    let goal = args["x"].is_number().then(|| ["x", "y", "z"].map(|axis| args[axis].as_f64().unwrap_or(f64::NAN)));
     let commit_res = client.call("cast_commit", json!({})).await?;
     let (origin_pos, origin_sys) = if options.log.is_some() {
         match client.call("get_ship_state", json!({})).await {
@@ -1220,6 +1231,12 @@ async fn commit_and_land_cast(
                     only_waits = OnlyWaits::new(options.signals.as_ref());
                 }
                 watch_cast(client, &format!("the cast to {label}"), &parsed, FORMS_S, options).await?;
+                if parsed.phase_name.as_deref() == Some("charge")
+                    && leads_home(client, goal, options)
+                    && client.call("cast_abort", json!({})).await.is_ok()
+                {
+                    bail!(SEEN);
+                }
                 continue;
             }
             CastProgress::Landed { .. } => true,
