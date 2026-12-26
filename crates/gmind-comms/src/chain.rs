@@ -186,6 +186,10 @@ pub(crate) mod tests {
                             break;
                         }
                     }
+                    // Somebody who looks for a relay that has stopped, and whose port the node has by now.
+                    if length == 0 {
+                        continue;
+                    }
                     let mut question = vec![0; length];
                     reader.read_exact(&mut question).await.unwrap();
                     let answer = told.lock().unwrap().answer(&question);

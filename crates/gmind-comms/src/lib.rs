@@ -1319,7 +1319,7 @@ pub(crate) mod tests {
     };
     use std::net::SocketAddr;
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     #[cfg(unix)]
     use std::sync::Mutex;
@@ -1560,8 +1560,12 @@ pub(crate) mod tests {
     }
 
     /// Takes its time over every message.
-    #[derive(Debug)]
-    struct Slow(Duration);
+    #[derive(Clone, Debug)]
+    struct Slow {
+        takes: Duration,
+        /// How many messages wait at all relays with this count, now and at most.
+        waiting: Arc<[AtomicUsize; 2]>,
+    }
 
     impl WritePolicy for Slow {
         fn admit_event<'a>(
@@ -1569,9 +1573,13 @@ pub(crate) mod tests {
             event: &'a Event,
             _: &'a SocketAddr,
         ) -> Pin<Box<dyn Future<Output = WritePolicyResult> + Send + 'a>> {
-            let takes = if event.kind == Kind::GiftWrap { self.0 } else { Duration::ZERO };
             Box::pin(async move {
-                tokio::time::sleep(takes).await;
+                if event.kind == Kind::GiftWrap {
+                    let [now, most] = &*self.waiting;
+                    most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    tokio::time::sleep(self.takes).await;
+                    now.fetch_sub(1, Ordering::SeqCst);
+                }
                 WritePolicyResult::Accept
             })
         }
@@ -1723,10 +1731,10 @@ pub(crate) mod tests {
     async fn a_message_to_many_is_on_its_way_to_several_of_them_at_a_time() {
         let dir = tempfile::tempdir().unwrap();
         let (_relay, up) = relay(LocalRelayBuilder::default).await;
-        let takes = Duration::from_millis(400);
+        let policy = Slow { takes: Duration::from_millis(400), waiting: Arc::default() };
         let (mut slow, mut members) = (Vec::new(), Vec::new());
         for name in ["m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9"] {
-            let (relay, own) = relay(|| LocalRelayBuilder::default().write_policy(Slow(takes))).await;
+            let (relay, own) = relay(|| LocalRelayBuilder::default().write_policy(policy.clone())).await;
             let member = Member::new(dir.path(), name, &[&up, &own]).await;
             member.publishes(&[], &[]).await;
             slow.push((relay, own));
@@ -1741,15 +1749,15 @@ pub(crate) mod tests {
             assert_eq!(taken_by.collect::<Vec<_>>(), members.iter().map(|(name, _)| (*name, 2, 0)).collect::<Vec<_>>());
             began.elapsed()
         };
-        let took = sends().await;
-        assert!(took < takes * 10, "one after the other: {took:?}");
+        sends().await;
+        assert!(policy.waiting[1].load(Ordering::SeqCst) > 1, "one after the other");
 
         // Relays may want them slower.
         let mut config = CommsConfig::load(&boss.config).unwrap();
         config.fanout_pace_ms = 200;
         config.save(&boss.config).unwrap();
         let took = sends().await;
-        assert!(took >= Duration::from_millis(200) * 9 + takes, "{took:?}");
+        assert!(took >= Duration::from_millis(200) * 9 + policy.takes, "{took:?}");
     }
 
     /// A message that was written and stamped so many hours ago.

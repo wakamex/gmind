@@ -530,8 +530,9 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tokio::task::JoinHandle;
 
-    /// More than a second, because a relay may keep either of two reports from the same second.
-    const EVERY: Duration = Duration::from_millis(1_200);
+    /// Well over a second, because a relay may keep either of two reports from the same second, and on a busy computer
+    /// one goes out late.
+    const EVERY: Duration = Duration::from_millis(1_800);
     const DAY_S: u64 = 86_400;
 
     #[tokio::test]
