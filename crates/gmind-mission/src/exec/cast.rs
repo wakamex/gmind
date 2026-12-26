@@ -1130,7 +1130,7 @@ pub(crate) async fn watch_cast(
     }
     let limits = SafetyLimits { stands_raiders: true, ..options.limits.clone() };
     let Ok(snap) = read_safety_snapshot(client, &limits).await else { return Ok(()) };
-    if let Some(why) = why_leap_first(&snap, cast, forms_s, &limits)
+    if let Some(why) = why_leap_first(&snap, cast, forms_s, &limits).filter(|_| !options.casts_anyway)
         && client.call("cast_abort", json!({})).await.is_ok()
     {
         return Err(break_off(client, &format!("broke off {what}"), &[why]).await);

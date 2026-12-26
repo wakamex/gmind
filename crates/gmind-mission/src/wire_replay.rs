@@ -1829,12 +1829,12 @@ pub fn replay_wire_logs(
 
                             // Behavioral invariant 1: under fire with online cast gear + fuel +
                             // safe heat + not on post-cast cooldown should EscapeCast, EXCEPT when
-                            // (a) Leap-clearing past 12 km Cutting Laser range first, or
+                            // (a) Leap-clearing past 12 km Cutting Laser range first, or leaping on until nobody could
+                            //     reach the ship during its cast, or
                             // (b) executing a certified opt-in fight-back engagement / open-range.
-                            let leap_clear_intended = close_armed_attacker_needs_leap_first(
-                                &world.ws,
-                                !world.snap.aggressors.is_empty(),
-                            ) && proposed_leap_fly;
+                            let is_attacked = !world.snap.aggressors.is_empty();
+                            let leaps_first = close_armed_attacker_needs_leap_first(&world.ws, is_attacked);
+                            let leap_clear_intended = escape.leaps_on || leaps_first && proposed_leap_fly;
                             let certified_duel_intended = config.when_attacked != WhenAttacked::Leave
                                 && world
                                     .active_duel_assessment
@@ -2957,7 +2957,7 @@ mod tests {
             // Phase 2: Opened range to 22 km -> gate still passes with M-Lens -> must EngageTarget (Railgun)!
             json!({"v":1,"seq":10,"ts_ms":4000,"src":"gmind-daemon","kind":"poll","name":"list_ships","args":{},"result":{"ships":[{"ball_id":"9000000000000000055","pilot_id":3000001,"pilot_name":"Raider Alpha","npc":false,"distance":22_000.0,"attacking_me":true,"targeting_me":true}]}}),
             json!({"v":1,"seq":11,"ts_ms":4100,"src":"gmind-daemon","kind":"poll","name":"get_ship_state","args":{},"result":{"ball_id":"9000000000000000001","in_space":true,"position":[17000.0,0.0,0.0],"speed":0.0,"solar_system_id":30000001}}),
-            // Phase 3: Surprise Eclipsite hits (85 HP, 90 HP) -> posterior flips gate_pass to false -> immediate EscapeCast!
+            // Phase 3: Surprise Eclipsite hits (85 HP, 90 HP) -> posterior flips gate_pass to false -> escape by Leap!
             json!({"v":1,"seq":12,"ts_ms":5000,"src":"gmind-daemon","kind":"event","name":"game_message","payload":{"kind":"combat","text":"85 from Raider Alpha [Assembly] - Cutting Laser - Hits"}}),
             json!({"v":1,"seq":13,"ts_ms":5600,"src":"gmind-daemon","kind":"event","name":"game_message","payload":{"kind":"combat","text":"90 from Raider Alpha [Assembly] - Cutting Laser - Hits"}}),
             json!({"v":1,"seq":14,"ts_ms":5800,"src":"gmind-daemon","kind":"poll","name":"get_ship_state","args":{},"result":{"ball_id":"9000000000000000001","in_space":true,"position":[17000.0,0.0,0.0],"speed":0.0,"solar_system_id":30000001}}),
@@ -3015,8 +3015,8 @@ mod tests {
         .unwrap();
         assert!(aimed.escape_commands_proposed.contains_key("EngageTarget"), "{:?}", aimed.escape_commands_proposed);
 
-        // When it defends itself: opens range inside 15 km (FlyToPoint(leap)), engages at 22 km
-        // (EngageTarget), then flips immediately to EscapeCast when Eclipsite hits arrive!
+        // When it defends itself: opens range inside 15 km (FlyToPoint(leap)), engages at 22 km (EngageTarget), then
+        // flips to the escape when Eclipsite hits arrive. That Leaps on, as the attacker could reach it during a cast.
         let duel_rep = replay_wire_logs(
             &[log_path],
             &WireReplayConfig {
@@ -3028,9 +3028,9 @@ mod tests {
         .unwrap();
         assert!(duel_rep.emitted_catalog_violations.is_empty(), "{:?}", duel_rep.emitted_catalog_violations);
         assert!(duel_rep.behavioral_findings.is_empty(), "{:?}", duel_rep.behavioral_findings);
-        assert_eq!(duel_rep.escape_commands_proposed.get("FlyToPoint(leap)"), Some(&1));
+        assert_eq!(duel_rep.escape_commands_proposed.get("FlyToPoint(leap)"), Some(&2));
         assert_eq!(duel_rep.escape_commands_proposed.get("EngageTarget"), Some(&1));
-        assert_eq!(duel_rep.escape_commands_proposed.get("EscapeCast"), Some(&1));
+        assert_eq!(duel_rep.escape_commands_proposed.get("EscapeCast"), None);
         let fv = duel_rep.fight_validation.unwrap();
         assert_eq!(fv.final_gate_verdict.as_deref(), Some("escape"));
         assert!(

@@ -20,15 +20,17 @@ use crate::exec::shell::use_item;
 use crate::exec::wreck::{self, NextRound, found_by_then};
 use crate::exec::wreck_clock::WreckClock;
 use crate::guard::{
-    LASER_KILL_RANGE_M, cast_away, close_armed_attacker_needs_leap_first, next_escape_seed, open_range_escape_point,
-    place_aside, recent_escape_points, record_recent_escape_point, should_cast_for_escape, vary_away_escape_point,
+    LASER_KILL_RANGE_M, can_cast_away, cast_away, close_armed_attacker_needs_leap_first, far_escape_point,
+    leaps_from_a_player, next_escape_seed, open_range_escape_point, place_aside, recent_escape_points,
+    record_recent_escape_point, should_cast_for_escape, vary_away_escape_point,
 };
 use crate::mission::{Requirements, mission_sha256};
+use crate::raid::cast_away_s;
 use crate::resolve::SHADE_GAP_M;
 use crate::runner::{FailedMission, RunOptions, StepOutcome, execute_step};
 use crate::safety::{
     NearbyShipSummary, SafetyLimits, SafetySnapshot, company_in, ensure_certified, evaluate_backup_decision,
-    stays_in_shade,
+    players_in, stays_in_shade,
 };
 use crate::stack::{HotReloadEvent, StackedMission, load_stacked_missions_from_file};
 use crate::step::{MissionStep, ModuleTarget, Right, Step};
@@ -337,6 +339,18 @@ impl ArbiterWorld {
     /// its engine is offline.
     pub(crate) fn is_held_still(&self) -> bool {
         self.ws.ship_powered && self.snap.cannot_move()
+    }
+
+    /// Whether a cast could take the ship away.
+    fn can_cast_away(&self) -> bool {
+        can_cast_away(&self.ws, self.has_cast_gear) && !self.is_held_still()
+    }
+
+    /// Whether a player has the ship in reach, or could have it before a cast that is ordered now has taken it away.
+    fn is_reached_before_a_cast(&self, limits: &SafetyLimits) -> bool {
+        let players = players_in(&self.ws, &self.snap);
+        let comes_in_s = |place| limits.arms.first_comes_in_s(&players, self.ws.pos, place);
+        comes_in_s(self.ws.pos) == 0.0 || comes_in_s(self.ws.rests()) < cast_away_s(self.snap.since_landing_s)
     }
 
     /// Looks up a fitted printer/refinery by normalized machine key (`type:<name>` or `id:<id>`).
@@ -807,6 +821,13 @@ pub struct EscapeMode {
     /// Backoff timestamp after an `EscapeCast` failure (e.g. cast cooldown or >800 K heat) so the
     /// next tick falls back immediately to a Leap escape instead of stalling.
     pub cast_backoff_until_ms: u64,
+    /// Until when its cast does not wait for a Leap to make room, because the last one did not start.
+    pub leap_backoff_until_ms: u64,
+    /// Whether the ship Leaps on, because a player could have it in reach before a cast has taken it away.
+    pub leaps_on: bool,
+    /// Whether a player has attacked the ship. They can come after it when they have let go of it, so this escape goes on
+    /// until its cast.
+    pub from_a_player: bool,
     /// Whether fight-back has stopped counting on its aimed gun until the escape ends: the gun was unpowered or
     /// out of slugs, or the capacitor short of a shot and a Leap away.
     pub gun_out: bool,
@@ -833,6 +854,22 @@ impl EscapeMode {
     /// Records an `EscapeCast` failure so subsequent ticks fall back to Leap escape for 15 s.
     pub fn note_cast_failed(&mut self, now_ms: u64) {
         self.cast_backoff_until_ms = now_ms.saturating_add(15_000);
+        self.from_a_player = false;
+    }
+
+    /// Records that its Leap did not start, so that for 15 s the ship casts from where it is.
+    pub(crate) fn note_leap_refused(&mut self, now_ms: u64) {
+        self.leap_backoff_until_ms = now_ms.saturating_add(15_000);
+    }
+
+    /// Whether the ship has to get away, or has not yet got away from a player who attacked it.
+    pub(crate) fn is_needed(&self, world: &ArbiterWorld, base_hull: f64, limits: &SafetyLimits) -> bool {
+        self.is_hunted(world) || escape_needed(world, base_hull, limits)
+    }
+
+    /// Whether a player who attacked the ship could still come after it, and a cast would end that.
+    fn is_hunted(&self, world: &ArbiterWorld) -> bool {
+        self.from_a_player && world.can_cast_away() && !world.snap.all_players.is_empty()
     }
 
     /// Lets the next look give its orders again, because the last ones were not carried out.
@@ -848,8 +885,7 @@ pub(crate) fn escape_needed(world: &ArbiterWorld, base_hull: f64, limits: &Safet
     if !world.snap.aggressors.is_empty() || world.snap.hull_damage > base_hull + 0.5 {
         return true;
     }
-    let is_hot = !world.snap.is_shaded(limits.sunlit_k)
-        && world.snap.internal_k >= world.snap.overheat_at_k - limits.overheat_margin_k;
+    let is_hot = is_hot(&world.snap, limits);
     match &world.chain_state {
         ChainState::Open { contact: SafetyContact::Cover, plan: None, .. } => {
             let can_cast = should_cast_for_escape(&world.ws, None, world.has_cast_gear, false);
@@ -858,6 +894,11 @@ pub(crate) fn escape_needed(world: &ArbiterWorld, base_hull: f64, limits: &Safet
         ChainState::Open { .. } => true,
         ChainState::Closed { .. } => is_hot,
     }
+}
+
+/// Whether the ship stands in the sun and is about to overheat.
+fn is_hot(snap: &SafetySnapshot, limits: &SafetyLimits) -> bool {
+    !snap.is_shaded(limits.sunlit_k) && snap.internal_k >= snap.overheat_at_k - limits.overheat_margin_k
 }
 
 /// Whether the best the ship can do from here is to fly into shade where nobody was met lately.
@@ -910,12 +951,15 @@ impl EscapeMode {
         base_hull: f64,
         options: &RunOptions,
     ) -> EscapeTick {
-        let is_needed = escape_needed(world, base_hull, &options.limits);
+        let leapt_on = std::mem::take(&mut self.leaps_on);
+        let is_hunted = self.is_hunted(world);
+        let is_needed = self.is_needed(world, base_hull, &options.limits);
         // Getting away from players who did nothing needs no shade when a goal flies on.
         let ends_anywhere = self.stepped_aside && self.recoverable && self.goal_flies_on;
         let goes_on = self.active && !ends_anywhere && !world.is_held_still();
         if is_needed || (goes_on && leads_to_shade(&world.chain_state)) {
-            let is_attacked = !world.snap.aggressors.is_empty()
+            let has_aggressors = is_hunted || !world.snap.aggressors.is_empty();
+            let is_attacked = has_aggressors
                 || world.ws.threats.under_active_fire
                 || world.ws.threats.targeting_me
                 || world.snap.hull_damage > base_hull + 0.5;
@@ -1033,16 +1077,26 @@ impl EscapeMode {
                 self.gun_out = true;
             }
             let certified_duel = certified_duel.filter(|_| !(aimed && self.gun_out));
+            // The ship that stands and fights may go on where it is once the other has let go of it.
+            self.from_a_player |= is_attacked && !raiders_only && certified_duel.is_none();
+            let stays_in_shade = !is_hunted && stays_in_shade(&world.chain_state, &world.snap, &options.limits);
+            // From its order until it takes the ship away, a cast holds it nearly still. So the ship Leaps on for as long
+            // as a player could have it in reach by then, unless the sun would hurt it meanwhile.
+            self.leaps_on = certified_duel.is_none()
+                && !(steps_aside || stays_in_shade || is_hot(&world.snap, &options.limits))
+                && world.now_ms >= self.leap_backoff_until_ms
+                && world.can_cast_away()
+                && leaps_from_a_player(&world.ws, has_aggressors)
+                && world.is_reached_before_a_cast(&options.limits);
+            if self.leaps_on && !leapt_on {
+                self.last_escape_fly = None;
+            }
             // The estimate for raiders counts on the whole Leap. The cast can charge as soon as the ship only coasts.
             let want_cast = certified_duel.is_none()
+                && !self.leaps_on
                 && !(raiders_only && self.is_driven)
                 && world.now_ms >= self.cast_backoff_until_ms
-                && should_cast_for_escape(
-                    &world.ws,
-                    backup.as_ref(),
-                    world.has_cast_gear,
-                    !world.snap.aggressors.is_empty(),
-                );
+                && should_cast_for_escape(&world.ws, backup.as_ref(), world.has_cast_gear, has_aggressors);
 
             // 2. Cancel active docking or conflicting cast plot.
             if world.ws.docking_mode {
@@ -1084,8 +1138,7 @@ impl EscapeMode {
 
             // 4. Emit the fight-back (as the overlay's `when_attacked` says, against an attacker) or escape actuator
             // command.
-            let leap_first_open_range =
-                close_armed_attacker_needs_leap_first(&world.ws, !world.snap.aggressors.is_empty());
+            let opens_range = self.leaps_on || close_armed_attacker_needs_leap_first(&world.ws, has_aggressors);
             if let Some((duel, target_ball_id, weapon_id)) = certified_duel {
                 let fight_min_m = duel.recommended_fight_min_m.max(LASER_KILL_RANGE_M);
                 let in_weapon_range = duel.range_m <= world.fitted_weapon_range_m
@@ -1194,18 +1247,20 @@ impl EscapeMode {
                     command: ShipCommand::EscapeCast,
                     reason: format!("escape cast away ({contact_label})"),
                 });
-            } else if self.is_leaping {
+            } else if self.is_leaping && (self.is_driven || !self.leaps_on) {
                 // Where the ship goes next shows from where the Leap has brought it.
                 self.last_escape_fly = None;
-            } else if self.rests_here || stays_in_shade(&world.chain_state, &world.snap, &options.limits) {
+            } else if self.rests_here && !self.leaps_on || stays_in_shade {
                 // Nothing to do until the fight counts as over, or the ship has cooled down.
-            } else if backup.is_some() || leap_first_open_range {
+            } else if backup.is_some() || opens_range {
                 let here = world.snap.position.unwrap_or(world.ws.pos);
                 let to_open_space = matches!(
                     backup.as_ref().map(|b| &b.primitive),
                     Some(BackupPrimitive::Shade { occluder_ball_id, .. }) if occluder_ball_id.starts_with("cold-space:")
                 );
-                let (dest, is_away_leg) = if leap_first_open_range {
+                let (dest, is_away_leg) = if self.leaps_on {
+                    (Some(far_escape_point(&world.ws, here)), true)
+                } else if opens_range {
                     // 0.8.3.1 high-tier Cutting Laser defense: open range past 12 km by Leap
                     // immediately instead of hiding behind a close rock or sitting stationary.
                     let away = match backup.as_ref().map(|b| &b.primitive) {
@@ -1262,7 +1317,7 @@ impl EscapeMode {
                             (candidate_point, false, world.now_ms.saturating_sub(ts))
                         }
                         _ => {
-                            let chosen = if is_away_leg {
+                            let chosen = if is_away_leg && !self.leaps_on {
                                 let varied = vary_away_escape_point(
                                     candidate_point,
                                     here,
@@ -1309,10 +1364,11 @@ impl EscapeMode {
                                 activate_leap: emergency_leap,
                                 into_shade: !is_away_leg && !to_open_space,
                             },
-                            reason: format!(
-                                "escape toward shade ({:.0} m, leap={emergency_leap}, {contact_label})",
-                                dist
-                            ),
+                            reason: if self.leaps_on {
+                                format!("leap on, as a player could reach the ship before a cast ends ({contact_label})")
+                            } else {
+                                format!("escape toward shade ({dist:.0} m, leap={emergency_leap}, {contact_label})")
+                            },
                         });
                     }
                 } else {
@@ -1344,8 +1400,17 @@ impl EscapeMode {
             blocked.insert(ResourceSlot::CargoTransfer);
             // Whether a way into shade leads past those it left shows only from where its Leap has brought it.
             if (world.ws.leaping || self.is_leaping) && !ends_anywhere {
+                // One that was to go on until the cast leads to no place.
+                self.leaps_on = leapt_on && self.is_driven;
+                let let_go = CommandProposal {
+                    priority: 0,
+                    goal_id: "P0:safety".into(),
+                    resource: ResourceSlot::HullMotion,
+                    command: ShipCommand::DeactivateLeap,
+                    reason: "deactivate Leap, as nobody could come after the ship any more".into(),
+                };
                 return EscapeTick::Active {
-                    proposals: Vec::new(),
+                    proposals: Vec::from_iter(self.leaps_on.then_some(let_go)),
                     blocked_slots: blocked,
                     contact_label: "Cooldown".into(),
                     reason: "waiting for the end of the Leap".into(),
@@ -1358,7 +1423,7 @@ impl EscapeMode {
                 self.active = false;
                 self.last_escape_fly = None;
                 self.has_fled = false;
-                self.from_someone = false;
+                (self.from_someone, self.from_a_player) = (false, false);
                 (self.gun_out, self.stepped_aside) = (false, false);
                 let drop_fg = !self.recoverable;
                 self.recoverable = false;
@@ -3353,6 +3418,118 @@ pub(crate) mod tests {
         assert!(rests(|_| ()));
         assert!(!rests(|ws| ws.threats.under_active_fire = true));
         assert!(!rests(|ws| ws.threats.known_hostile_evade = true));
+    }
+
+    /// A ship with a Leap, casting gear and `cap_mj` left that moves away from Raider at `mps`, while Raider is `km` away
+    /// and attacks it.
+    fn chased(km: f64, mps: f64, cap_mj: f64) -> ArbiterWorld {
+        let mut world = away_from_raider(km, mps, cap_mj, true);
+        world.ws.threats.attacker_pos = Some([0.0, 0.0, km * 1e3]);
+        world
+    }
+
+    fn away_from_raider(km: f64, mps: f64, cap_mj: f64, attacks: bool) -> ArbiterWorld {
+        let mut world = world_of(crate::safety::snapshot_from_values(
+            &json!({"in_space": true, "ball_id": "self-1", "solar_system_id": 42, "position": [0.0, 0.0, 0.0],
+                "velocity": [0.0, 0.0, -mps], "speed": mps.abs()}),
+            &json!({"external": 2.7, "internal": 40.0, "overheat_at": 500.0}),
+            &json!({"shell_points": 2.0, "shell_points_cap": 100.0}),
+            &json!({"hull_hp": 2000.0, "hull_damage": 0.0, "capacitor": cap_mj, "capacitor_capacity": 250.0,
+                "fuel": 400.0}),
+            &json!({"ships": [{"ball_id": "raider-1", "pilot_name": "Raider", "pilot_id": 2_000_001, "npc": false,
+                "distance": km * 1e3, "attacking_me": attacks, "targeting_me": attacks}]}),
+            &SafetyLimits::default(),
+        ));
+        let place = |ship: &NearbyShipSummary| ship.at([0.0, 0.0, km * 1e3]);
+        world.ws.nearby_players = world.snap.all_players.iter().map(place).collect();
+        (world.fitted_leap_id, world.ws.ship_params.has_online_leap) = (Some(json!(101)), true);
+        world.has_cast_gear = true;
+        world
+    }
+
+    /// The options of a ship that knows Raider for a laser ship with this top speed of its Leap.
+    fn knows_raider(leap_mps: f64) -> RunOptions {
+        let arms = json!({"pilots": {"Raider": {"Cutting Laser": 1}}, "leap_mps": {"Raider": leap_mps}});
+        let arms = std::sync::Arc::new(serde_json::from_value(arms).unwrap());
+        RunOptions { limits: SafetyLimits { arms, ..SafetyLimits::default() }, ..RunOptions::default() }
+    }
+
+    /// Whether this tick casts, and how far away the point is that it Leaps to.
+    fn goes(escape: &mut EscapeMode, world: &ArbiterWorld, options: &RunOptions) -> (bool, Option<f64>) {
+        let EscapeTick::Active { proposals, .. } = escape.tick(world, 0.0, options) else { return (false, None) };
+        let leaps_to = |order: &CommandProposal| match order.command {
+            ShipCommand::FlyToPoint { point, activate_leap: true, .. } => Some(norm(sub(point, world.ws.pos)).round()),
+            _ => None,
+        };
+        let casts = proposals.iter().any(|order| order.command == ShipCommand::EscapeCast);
+        (casts, proposals.iter().find_map(leaps_to))
+    }
+
+    #[test]
+    fn an_escape_leaps_on_as_long_as_a_player_could_reach_the_ship_before_its_cast_ends() {
+        // From its order until it takes the ship away a cast needs 39 s, in which this Raider comes 81 km nearer and then
+        // reaches 12 km. This ship comes to rest 26 km farther on from 7 km/s.
+        const FAR: (bool, Option<f64>) = (false, Some(1_900_000.0));
+        const CAST: (bool, Option<f64>) = (true, None);
+        let (laser, slow, unknown) = (knows_raider(2_078.0), knows_raider(500.0), RunOptions::default());
+        // Raider has attacked the ship, which from beyond 100 km alone is no reason to leave.
+        let attacked = || EscapeMode { from_a_player: true, ..EscapeMode::default() };
+        for (what, options, world, wanted) in [
+            ("could come in time", &laser, chased(92.0, 0.0, 250.0), FAR),
+            ("could not", &laser, chased(94.0, 0.0, 250.0), CAST),
+            ("could not come after it where it coasts to", &laser, chased(75.0, 7_000.0, 250.0), CAST),
+            ("could where it coasts to", &laser, chased(110.0, -7_000.0, 250.0), FAR),
+            ("reaches it still, though not where it coasts to", &slow, chased(11.0, 7_000.0, 250.0), FAR),
+            ("may have the best that is common", &unknown, chased(322.0, 0.0, 250.0), FAR),
+            ("could not even with that", &unknown, chased(324.0, 0.0, 250.0), CAST),
+            ("no charge for a Leap", &laser, chased(60.0, 0.0, 39.0), CAST),
+        ] {
+            assert_eq!(goes(&mut attacked(), &world, options), wanted, "{what}");
+        }
+        // Right after a landing the game takes the next cast only 20.5 s later.
+        let mut landed = chased(120.0, 0.0, 250.0);
+        landed.snap.since_landing_s = Some(2.0);
+        assert_eq!(goes(&mut attacked(), &landed, &laser), FAR);
+        // Others who do nothing may do so once the ship lies still.
+        let mut others = chased(94.0, 0.0, 250.0);
+        let other = json!({"ball_id": "other-1", "pilot_name": "Other", "pilot_id": 2_000_002, "distance": 200_000.0});
+        others.snap.all_players.push(NearbyShipSummary::read(&other));
+        assert_eq!(goes(&mut EscapeMode::default(), &others, &laser), FAR);
+        // A ship that is too hot in the sun leaves as fast as it can, and one without casting gear Leaps as it did.
+        let mut hot = chased(60.0, 0.0, 250.0);
+        (hot.snap.external_k, hot.snap.internal_k, hot.ws.external_k, hot.ws.internal_k) = (560.0, 460.0, 560.0, 460.0);
+        assert_eq!(goes(&mut EscapeMode::default(), &hot, &laser), CAST);
+        let without = ArbiterWorld { has_cast_gear: false, ..chased(60.0, 0.0, 250.0) };
+        let (casts, leaps_m) = goes(&mut EscapeMode::default(), &without, &laser);
+        assert!(!casts && leaps_m.is_some_and(|m| m < 100_000.0), "{leaps_m:?}");
+        // Where the Leap has just not started, the ship casts from where it is, unless Raider is right beside it.
+        for (km, casts) in [(60.0, true), (14.0, false)] {
+            let world = chased(km, 0.0, 250.0);
+            let mut escape = EscapeMode::default();
+            escape.note_leap_refused(world.now_ms);
+            assert_eq!(goes(&mut escape, &world, &laser).0, casts, "from {km} km");
+        }
+    }
+
+    #[test]
+    fn an_escape_from_a_player_goes_on_until_its_cast_even_when_they_let_go_of_the_ship() {
+        let options = knows_raider(2_078.0);
+        let mut escape = EscapeMode::default();
+        assert_eq!(goes(&mut escape, &chased(60.0, 0.0, 250.0), &options), (false, Some(1_900_000.0)));
+        let lets_go = |km, mps| away_from_raider(km, mps, 250.0, false);
+        // Its Leap goes on without another order, and ends for the cast.
+        (escape.is_leaping, escape.is_driven) = (true, true);
+        let mut world = lets_go(50.0, 5_000.0);
+        assert!(escape.is_needed(&world, 0.0, &options.limits) && !escape_needed(&world, 0.0, &options.limits));
+        assert_eq!(goes(&mut escape, &world, &options), (false, None));
+        world = lets_go(70.0, 7_000.0);
+        assert_eq!(goes(&mut escape.clone(), &world, &options), (true, None));
+        // Nor does it fly on to nowhere once nobody is in view any more.
+        world.snap.all_players.clear();
+        let EscapeTick::Active { proposals, .. } = escape.tick(&world, 0.0, &options) else {
+            panic!("the ship still flies");
+        };
+        assert_eq!(proposals.iter().map(|order| &order.command).collect::<Vec<_>>(), [&ShipCommand::DeactivateLeap]);
     }
 
     #[test]

@@ -2968,7 +2968,8 @@ async fn a_ship_casts_only_a_short_way_from_raiders_where_it_may_stay_in_the_lig
         let nose = game.nose;
         game.snag = is_blocked.then(|| (add(HERE, scale(nose, 3_000.0)), 1_000.0));
         let (_, log) = watch_game(&mut game, tag, 90, Some(r#"[{"do": "wait", "seconds": 60}]"#)).await;
-        assert_eq!((game.casts.len(), game.engaged.len()), (1, 0), "{tag}: {:?}", named(&log, "arbiter"));
+        let leaps = usize::from(tag == "player");
+        assert_eq!((game.casts.len(), game.engaged.len()), (1, leaps), "{tag}: {:?}", named(&log, "arbiter"));
         let way = sub(game.casts[0], HERE);
         let Some(straight) = straight else {
             assert!(norm(way) > 1.0e10, "{tag}: {:.0} km", norm(way) / 1_000.0);
@@ -3853,8 +3854,8 @@ async fn a_goal_goes_on_elsewhere_after_a_group_came_by() {
         (among_players, hit.clone(), [0, 1, 0, 1]),
         (own, vec![], [1, 0, 0, 0]),
         (own, hit, [0, 1, 0, 1]),
-        // Without damage, while it turns to leave them.
-        (own, vec![(7.5, 0.0)], [0, 1, 0, 0]),
+        // Without damage, while it turns to leave them. Whoever shot could come after it.
+        (own, vec![(7.5, 0.0)], [0, 1, 0, 1]),
         (back_to_them, vec![], [0, 1, 0, 0]),
     ] {
         let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
@@ -4548,6 +4549,50 @@ async fn moves_that_cannot_be_flown_leave_the_rest_of_the_policy_and_the_fight_t
     assert_eq!(refused[0]["strategy"], "side");
     assert!(refused[0]["error"].as_str().is_some_and(|error| error.contains("no connection")), "{}", refused[0]);
     assert!(named(&log, "fight_moved").is_empty() && game.calls.get("fly_to") > Some(&0), "{:?}", game.calls);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_leaps_on_until_the_player_who_comes_after_it_is_too_far_behind_to_reach_it_during_its_cast() {
+    let lets_go: Change = |game| game.attackers.clear();
+    let is_gone: Change = |game| (game.attackers, game.players) = (vec![], vec![]);
+    // Raider hits the ship from so far away, and comes after it at so many m/s from then on.
+    for (tag, km, mps, then, casts, reaches) in [
+        ("from_13_km", 13.0, 2_078.0, None, 1, false),
+        ("from_22_km", 22.0, 2_078.0, None, 1, false),
+        ("from_40_km", 40.0, 2_078.0, None, 1, false),
+        ("lets_go", 22.0, 2_078.0, Some((8.0, lets_go)), 1, false),
+        ("is_gone", 22.0, 2_078.0, Some((8.0, is_gone)), 0, false),
+        // No Leap shakes off one as fast as the ship, which casts with the last of its charge.
+        ("as_fast", 70.0, 6_996.0, None, 1, true),
+    ] {
+        let beside = temp_dir(&format!("{tag}_arms"));
+        let overlay = beside.join("overlay.toml");
+        std::fs::write(&overlay, "avoid_pilots = []\n").unwrap();
+        let arms = json!({"pilots": {"Raider": {"Cutting Laser": 1}}, "leap_mps": {"Raider": mps}});
+        std::fs::write(beside.join(crate::overlay::WEAPONS_FILE), arms.to_string()).unwrap();
+        let mut game = LeapGame::new([500_000.0, 0.0, 0.0], [0.0; 3], 0.0);
+        game.fit_cast_gear();
+        game.players = vec![("Raider", [500_000.0, 0.0, km * 1e3], [0.0, 0.0, -mps])];
+        game.later = [Some((0.0, RAIDER_HITS)), then].into_iter().flatten().collect();
+        let (_, log) = watch_game_with(&mut game, tag, 200, None, Some(overlay)).await;
+        let _ = std::fs::remove_dir_all(&beside);
+        let orders = told(&log, "arbiter");
+        assert_eq!((game.engaged.len(), game.casts.len(), game.aborts), (1, casts, 0), "{tag}: {orders:?}");
+        let held_s = game.released[0].0 - game.engaged[0].0;
+        assert_eq!(held_s > 90.0, reaches, "{tag}: Leapt for {held_s:.1} s");
+        assert_eq!(game.came_near_m < 12_000.0, reaches, "{tag}: within {:.0} m during the cast", game.came_near_m);
+        assert!(norm(game.velocity) < 100.0 && game.capacitor_mj > 30.0, "{tag}: {:.0} MJ left", game.capacitor_mj);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ship_whose_leap_does_not_start_casts_away_from_where_it_is() {
+    let mut game = attacked("fire_weapon", [0.0; 3]);
+    game.fit_cast_gear();
+    game.most_leaps = 0;
+    let (_, log) = watch_game(&mut game, "no_leap", 60, None).await;
+    assert_eq!((game.engaged.len(), game.casts.len()), (0, 1), "{:?}", named(&log, "leap_activate_error"));
+    assert!(game.set_out_s < 12.0, "cast after {:.1} s", game.set_out_s);
 }
 
 #[tokio::test(start_paused = true)]

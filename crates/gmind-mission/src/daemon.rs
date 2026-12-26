@@ -145,6 +145,8 @@ pub struct EventSignals {
     pub scan_finished: AtomicBool,
     /// Whether a cast has taken the ship to where it was cast.
     pub got_away: AtomicBool,
+    /// Whether a Leap that was to take the ship out of danger did not start.
+    pub(crate) leap_refused: AtomicBool,
     /// How many [`NeedsAnswers`] there are.
     need_answers: AtomicUsize,
     /// How many [`OnlyWaits`] there are.

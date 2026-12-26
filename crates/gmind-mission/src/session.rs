@@ -17,7 +17,7 @@
 use crate::arbiter::{
     ActiveGoal, ArbiterState, ArbiterWorld, CommandProposal, EscapeMode, EscapeTick, FUEL_PRINTER, GoalFailure, GoalKind,
     GoalTick, IndustryJobState, IndustrySlot, Outcome, ResourceSlot, ShipCommand, StackWatch,
-    active_step_parked_ok, arbitrate, assess_live_duel, book_craft, book_jobs_gone, book_round, current_step, escape_needed,
+    active_step_parked_ok, arbitrate, assess_live_duel, book_craft, book_jobs_gone, book_round, current_step,
     execute_arbiter_command, fight_moves, flees_locks, flees_raiders, flies_drill, flies_on, goal_contains_craft,
     is_indoors, is_safe_but_hurt, leave_lookout, log_order, mark_one_shot_goal_completed, mission_to_active_goal,
     parse_industry_slots, partner, progress_of, retire, should_use_leap, spars_with, stands_raiders, want_ship,
@@ -1201,7 +1201,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let options = self.options.clone();
 
         // An escape begins by calling off a plotted cast.
-        if escape_needed(world, tick.base_hull, &options.limits) {
+        if self.escape.is_needed(world, tick.base_hull, &options.limits) {
             if !was_escaping || self.cast_plotted {
                 self.cast_plotted = is_cast_plotted(self.client).await;
             }
@@ -1215,6 +1215,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         }
         self.escape.rests_here = self.escape.has_fled
             && is_safe_but_hurt(&world.ws, &tick.envelope, &SafetyCalibration::default());
+        if self.signals.leap_refused.swap(false, Ordering::AcqRel) {
+            self.escape.note_leap_refused(world.now_ms);
+        }
         let leap = self.ship.leap.as_ref().filter(|leap| leap.flees());
         (self.escape.is_leaping, self.escape.is_driven) = (leap.is_some(), leap.is_some_and(|leap| !leap.coasts));
         match self.escape.tick(world, tick.base_hull, &options) {
@@ -1939,7 +1942,9 @@ impl<'a, G: GhostClient> Session<'a, G> {
         let ShipCommand::FlyToPoint { point, distance, go_around, into_shade, .. } = win.command else {
             return false;
         };
-        if self.ship.leap.as_ref().is_some_and(|leap| leap.goal_id == win.goal_id) {
+        // An escape that Leaps on does so while the last Leap still coasts.
+        let goes_on = |leap: &LeapUnderWay| leap.coasts && self.escape.leaps_on;
+        if self.ship.leap.as_ref().is_some_and(|leap| leap.goal_id == win.goal_id && !goes_on(leap)) {
             return true;
         }
         let gap_m = distance.max(SAME_FLIGHT_M);
@@ -2022,7 +2027,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
             ShipCommand::FlyToPoint { point, distance, activate_leap: true, into_shade, .. } => {
                 if let Some(id) = world.fitted_leap_id.clone() {
                     let is_attacked = !world.snap.aggressors.is_empty();
-                    let leg = if close_armed_attacker_needs_leap_first(&world.ws, is_attacked) {
+                    let leg = if self.escape.leaps_on || close_armed_attacker_needs_leap_first(&world.ws, is_attacked) {
                         LeapLeg::away(self.client, id, *point, &self.options).await
                     } else if *into_shade {
                         let leap_mps = world.ws.ship_params.leap_speed_mps;
@@ -2048,6 +2053,7 @@ impl<'a, G: GhostClient> Session<'a, G> {
                 options.log_decision("salve", what);
             }
             ShipCommand::EscapeCast => {
+                self.escape.from_a_player = false;
                 sync_recent_escape_points(&mut self.state);
                 self.save();
             }
@@ -2397,6 +2403,10 @@ impl LeapUnderWay {
             ended => {
                 if let Ok(LegState::Refused(err)) = &ended {
                     options.log_decision("leap_activate_error", json!({"error": format!("{err:#}")}));
+                }
+                let never_left = ended.is_ok() && self.flees() && !self.leg.engaged();
+                if let Some(signals) = options.signals.as_ref().filter(|_| never_left) {
+                    signals.leap_refused.store(true, Ordering::Release);
                 }
                 self.leg.release(client).await;
                 None

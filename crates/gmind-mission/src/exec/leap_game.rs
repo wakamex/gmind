@@ -590,6 +590,8 @@ pub(crate) struct LeapGame {
     pub plots: Vec<Vec3>,
     pub casts: Vec<Vec3>,
     pub aborts: usize,
+    /// How near a player came to the ship during its casts.
+    pub came_near_m: f64,
     /// How often each command was sent.
     pub calls: HashMap<String, usize>,
     /// How many requests the game got, those in batches counted one by one.
@@ -958,6 +960,7 @@ impl LeapGame {
             plots: Vec::new(),
             casts: Vec::new(),
             aborts: 0,
+            came_near_m: f64::INFINITY,
             calls: HashMap::new(),
             requests: 0,
             danger: None,
@@ -1785,6 +1788,9 @@ impl LeapGame {
             let wrecks = self.wrecks.iter().filter(|wreck| norm(sub(wreck.2, self.position)) < FIELD_M).count();
             let along = wrecks + self.in_field(&self.players).len() + self.in_field(&self.raiders).len();
             (self.weighed_kg, self.weighs_s) = (Some(self.mass_kg + OTHERS_KG * along as f64), f64::INFINITY);
+        }
+        if self.landing.is_some() {
+            self.came_near_m = self.came_near_m.min(self.nearest_m());
         }
         if let Some((_, mut point)) = self.landing.take_if(|(at, _)| self.time_s >= *at) {
             if let Some(from) = self.cast_from.take() {

@@ -906,25 +906,42 @@ pub const FCU_LEAP_CLEAR_RANGE_M: f64 = 15_000.0;
 /// Charge (MJ) an escape Leap starts with at least, enough for 20 km even at a starter ship's speed.
 pub const ESCAPE_LEAP_MIN_CAP_MJ: f64 = 40.0;
 
+/// Whether an online Leap has the charge to start and take the ship out of reach.
+fn can_leap_away(ws: &WorldState) -> bool {
+    ws.ship_params.has_online_leap && ws.cap_mj >= ESCAPE_LEAP_MIN_CAP_MJ
+}
+
+/// Whether somebody attacks the ship, has just done so, or is one that it has to leave before that.
+fn is_threatened(ws: &WorldState, has_aggressors: bool) -> bool {
+    has_aggressors
+        || ws.threats.under_active_fire
+        || ws.threats.attacking_me
+        || ws.threats.targeting_me
+        || ws.threats.hull_damage_rose
+        || ws.threats.known_hostile_evade
+}
+
+/// Whether the ship has to get away from others than raiders, and has a Leap for it that can start.
+pub fn leaps_from_a_player(ws: &WorldState, has_aggressors: bool) -> bool {
+    is_threatened(ws, has_aggressors) && !ws.threats.npc_fire_only && can_leap_away(ws)
+}
+
+/// Whether a cast could take the ship away: it has the gear and the fuel, and is not too hot.
+pub fn can_cast_away(ws: &WorldState, has_cast_gear: bool) -> bool {
+    let lacks_fuel = ws.fuel_kg > 0.0 && ws.fuel_kg < 55.0;
+    has_cast_gear && ws.internal_k < CAST_HEAT_LIMIT_K - 5.0 && !lacks_fuel
+}
+
 /// Returns `true` when an armed non-NPC attacker, known hostile, or threatening unknown player is
 /// within `FCU_LEAP_CLEAR_RANGE_M` (15 km), or `leap_first` says that players farther away are as
 /// dangerous, AND the ship has online Leap + >= 40 MJ capacitor to open range first (~2-3 s) instead
 /// of sitting stationary through a ~12 s cast charge that FCU-linked Cutting Laser batteries kill in
 /// 1.7-4.6 s. Where only raiders threaten the ship, `leap_first` alone decides.
 pub fn close_armed_attacker_needs_leap_first(ws: &WorldState, has_aggressors: bool) -> bool {
-    if !ws.ship_params.has_online_leap || ws.cap_mj < ESCAPE_LEAP_MIN_CAP_MJ {
-        return false;
-    }
     if ws.threats.npc_fire_only {
-        return ws.threats.leap_first;
+        return ws.threats.leap_first && can_leap_away(ws);
     }
-    let active_hostile = has_aggressors
-        || ws.threats.under_active_fire
-        || ws.threats.attacking_me
-        || ws.threats.targeting_me
-        || ws.threats.hull_damage_rose
-        || ws.threats.known_hostile_evade;
-    if !active_hostile {
+    if !leaps_from_a_player(ws, has_aggressors) {
         return false;
     }
     let attacker_close = ws
@@ -961,11 +978,7 @@ pub fn should_cast_for_escape(
     has_cast_gear: bool,
     has_aggressors: bool,
 ) -> bool {
-    if !has_cast_gear
-        || ws.internal_k >= CAST_HEAT_LIMIT_K - 5.0
-        || (ws.fuel_kg > 0.0 && ws.fuel_kg < 55.0)
-        || close_armed_attacker_needs_leap_first(ws, has_aggressors)
-    {
+    if !can_cast_away(ws, has_cast_gear) || close_armed_attacker_needs_leap_first(ws, has_aggressors) {
         return false;
     }
     let heat_cast = plan.is_some_and(|p| should_cast_out_of_heat(ws, p));
@@ -977,12 +990,6 @@ pub fn should_cast_for_escape(
             || ws.threats.targeting_me
             || ws.threats.under_active_fire))
         || triggering_company_raider(ws).is_some();
-    let active_fire_or_hostile = has_aggressors
-        || ws.threats.under_active_fire
-        || ws.threats.attacking_me
-        || ws.threats.targeting_me
-        || ws.threats.hull_damage_rose
-        || ws.threats.known_hostile_evade;
     let no_shade_in_a_leap = match plan.map(|p| &p.primitive) {
         None | Some(BackupPrimitive::Hold) => true,
         Some(BackupPrimitive::Shade { .. }) => {
@@ -993,7 +1000,7 @@ pub fn should_cast_for_escape(
             !point_within_a_leap(*escape_point, ws)
         }
     };
-    heat_cast || strain_cast || raider_hit || active_fire_or_hostile || no_shade_in_a_leap
+    heat_cast || strain_cast || raider_hit || is_threatened(ws, has_aggressors) || no_shade_in_a_leap
 }
 
 #[cfg(test)]

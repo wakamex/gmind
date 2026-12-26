@@ -2055,12 +2055,17 @@ pub(crate) fn company_in(
     snap: &SafetySnapshot,
     limits: &SafetyLimits,
 ) -> Option<Company> {
+    Some(Company::new(snap.position?, players_in(world, snap), limits.arms.clone(), snap.danger.as_ref()?))
+}
+
+/// The players around the ship, each with the position that `world` knows of them.
+pub(crate) fn players_in(world: &WorldState, snap: &SafetySnapshot) -> Vec<NearbyShipSummary> {
     let mut players = snap.all_players.clone();
     for player in &mut players {
         let known = world.nearby_players.iter().find(|p| p.ball_id == player.ball_id);
         player.position = known.map(|p| p.pos);
     }
-    Some(Company::new(snap.position?, players, limits.arms.clone(), snap.danger.as_ref()?))
+    players
 }
 
 /// Tells the log when the verdict on the players around the ship changes, or who could hit it, or which friends are near.
@@ -2301,7 +2306,7 @@ pub fn snapshot_from_values(
 
 impl NearbyShipSummary {
     /// The ship as the geometry wants it.
-    fn at(&self, pos: [f64; 3]) -> NearbyPlayer {
+    pub(crate) fn at(&self, pos: [f64; 3]) -> NearbyPlayer {
         let (ball_id, name) = (self.ball_id.clone(), self.label().to_owned());
         NearbyPlayer { ball_id, name, pos, radius_m: 30.0, speed_mps: self.speed_mps }
     }

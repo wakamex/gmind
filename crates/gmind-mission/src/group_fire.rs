@@ -105,6 +105,10 @@ fn leap_in_mps(top_mps: f64) -> f64 {
 
 /// Top speed of the Leap of a ship that is not listed, with two plain boosters, as most have.
 const UNKNOWN_LEAP_MPS: f64 = 2_078.0;
+/// What few ships go beyond: the top speed with two Twin Boosters, and the reach of a Railgun. A ship that is not listed
+/// counts with these where ours could no longer turn away from it.
+const FAST_LEAP_MPS: f64 = 7_118.0;
+const LONG_REACH_M: f64 = 45_000.0;
 
 /// How much longer the game holds a ship that landed so many seconds ago.
 pub(crate) fn hold_left_s(since_landing_s: Option<f64>) -> f64 {
@@ -215,6 +219,26 @@ impl Arms {
     /// How many pilots are listed.
     pub fn known_pilots(&self) -> usize {
         self.pilots.len()
+    }
+
+    /// In how many seconds `player` could have the ship in reach at the soonest: they come at the top speed of their Leap
+    /// from now on.
+    fn comes_in_s(&self, player: &NearbyShipSummary) -> f64 {
+        let reach_m = |name: &String| match &name[..] {
+            CUTTING_LASER => LASER_KILL_RANGE_M,
+            other => self.weapons.get(other).map_or(LONG_REACH_M, |weapon| weapon.range_m),
+        };
+        let listed = self.pilots.get(&player.name).into_iter().flatten();
+        let reach_m = listed.map(|(name, _)| reach_m(name)).reduce(f64::max).unwrap_or(LONG_REACH_M);
+        let leap_mps = self.leap_mps.get(&player.name).copied().unwrap_or(FAST_LEAP_MPS);
+        let short_m = player.distance_m - reach_m;
+        if short_m > 0.0 { short_m / leap_mps } else { 0.0 }
+    }
+
+    /// In how many seconds the first of these `players` around a ship at `here` could have one at `place` in reach at the
+    /// soonest, 0 when one has. A player without a position counts as being as near to it as they can be.
+    pub(crate) fn first_comes_in_s(&self, players: &[NearbyShipSummary], here: Vec3, place: Vec3) -> f64 {
+        seen_from(players, here, place).iter().map(|player| self.comes_in_s(player)).fold(f64::INFINITY, f64::min)
     }
 
     /// The weapons of `player`.
@@ -571,14 +595,19 @@ impl Company {
     }
 
     fn seen_from(&self, place: Vec3) -> Vec<NearbyShipSummary> {
-        let way_m = norm(sub(place, self.here));
-        let seen = self.players.iter().map(|player| {
-            let least_m = (player.distance_m - way_m).max(0.0);
-            let distance_m = player.position.map_or(least_m, |at| norm(sub(at, place)));
-            NearbyShipSummary { distance_m, ..player.clone() }
-        });
-        seen.collect()
+        seen_from(&self.players, self.here, place)
     }
+}
+
+/// These `players` around a ship at `here`, each as far away as from `place`, or as they are at least.
+fn seen_from(players: &[NearbyShipSummary], here: Vec3, place: Vec3) -> Vec<NearbyShipSummary> {
+    let way_m = norm(sub(place, here));
+    let seen = players.iter().map(|player| {
+        let least_m = (player.distance_m - way_m).max(0.0);
+        let distance_m = player.position.map_or(least_m, |at| norm(sub(at, place)));
+        NearbyShipSummary { distance_m, ..player.clone() }
+    });
+    seen.collect()
 }
 
 #[cfg(test)]
@@ -605,6 +634,34 @@ mod tests {
             "Ray": {"range_m": 30000, "speed_mps": null, "damage_by_s": [10, 20]}
         }
     }"#;
+
+    #[test]
+    fn a_player_can_be_there_as_soon_as_their_leap_and_their_longest_weapon_allow() {
+        let arms: Arms = serde_json::from_str(ARMS).unwrap();
+        for (name, km, comes_s) in [
+            ("Quad", 12.0, 0.0),
+            ("Quad", 93.0, 81_000.0 / 2_078.0),
+            ("Quick Quad", 93.0, 81_000.0 / 7_116.5),
+            ("Slow Quad", 12.0, 0.0),
+            ("Slow Quad", 12.1, f64::INFINITY),
+            // One of its weapons, and all of a ship that is not listed, are as good as any that is common.
+            ("Gunner", 45.0, 0.0),
+            ("Stranger", 45.0, 0.0),
+            ("Stranger", 323.0, 278_000.0 / 7_118.0),
+        ] {
+            assert_eq!(arms.first_comes_in_s(&ships(&[(name, km)]), [0.0; 3], [0.0; 3]), comes_s, "{name} at {km} km");
+        }
+        // Where the ship goes counts, for one whose place nobody knows as if they were ahead, and the first of several.
+        let mut players = ships(&[("Quad", 60.0), ("Slow Quad", 50.0)]);
+        let comes_in_s = |players: &[NearbyShipSummary]| arms.first_comes_in_s(players, [0.0; 3], [0.0, 0.0, -33_000.0]);
+        assert_eq!(comes_in_s(&players), 15_000.0 / 2_078.0);
+        players[0].position = Some([0.0, 0.0, 60_000.0]);
+        assert_eq!(comes_in_s(&players), 81_000.0 / 2_078.0);
+        players[1].position = Some([0.0, 0.0, -20_000.0]);
+        assert_eq!(comes_in_s(&players), 81_000.0 / 2_078.0, "13 km from where one without a Leap is");
+        players[1].position = Some([0.0, 0.0, -30_000.0]);
+        assert_eq!(comes_in_s(&players), 0.0);
+    }
 
     fn around(players: &[(&str, f64)], hull_left: f64, top_mps: f64) -> Exposure {
         let arms = serde_json::from_str(ARMS).unwrap();

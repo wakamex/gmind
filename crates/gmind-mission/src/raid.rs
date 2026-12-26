@@ -153,7 +153,7 @@ struct Way {
 
 impl Way {
     fn by_cast(target: &Target) -> Self {
-        Self { leap: None, gone_s: next_cast_s(target) + target.cast_s() }
+        Self { leap: None, gone_s: next_cast_s(target.since_landing_s) + target.cast_s() }
     }
 
     /// By a Leap of `mps` that starts `starts_s` after its order, and a cast from where it ends. By then the game takes
@@ -172,8 +172,13 @@ impl Way {
 }
 
 /// In how many seconds the game takes the ship's next cast.
-fn next_cast_s(target: &Target) -> f64 {
-    target.since_landing_s.map_or(0.0, |since_s| (NEXT_CAST_S - since_s).max(0.0))
+fn next_cast_s(since_landing_s: Option<f64>) -> f64 {
+    since_landing_s.map_or(0.0, |since_s| (NEXT_CAST_S - since_s).max(0.0))
+}
+
+/// In how many seconds a cast into empty space has taken the ship away, if it is decided on now.
+pub(crate) fn cast_away_s(since_landing_s: Option<f64>) -> f64 {
+    next_cast_s(since_landing_s) + CAST_AWAY_S
 }
 
 /// The ways out, each as likely as the others, with a case for each.

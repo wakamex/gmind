@@ -114,6 +114,8 @@ pub struct RunOptions {
     pub exempt_from_bingo: bool,
     /// Lets casts go although they take somebody along, because the ship is in danger where it is.
     pub is_fleeing: bool,
+    /// Keeps the ship from breaking its cast off for a Leap, because it casts for want of the charge for one.
+    pub casts_anyway: bool,
     /// Lets a cast home go straight there although a stranger could follow it, because the ship cannot go by an [empty
     /// place](crate::exec::unseen) first.
     pub goes_straight: bool,
@@ -165,6 +167,7 @@ impl Default for RunOptions {
             active_goal_id: None,
             exempt_from_bingo: false,
             is_fleeing: false,
+            casts_anyway: false,
             goes_straight: false,
             along: Vec::new(),
             faces: Arc::default(),

@@ -13,8 +13,8 @@ use crate::runner::RunOptions;
 use crate::safety::{SafetySnapshot, build_live_world_state, is_mild_sunlight, mark_group_fire};
 use anyhow::{Result, bail};
 pub use ghost_world::cast::{
-    ESCAPE_LEAP_MIN_CAP_MJ, FCU_LEAP_CLEAR_RANGE_M, LASER_KILL_RANGE_M, MAX_UNPROVEN_HEAT_SHADE_M,
-    close_armed_attacker_needs_leap_first, point_within_a_leap, shade_within_a_leap,
+    ESCAPE_LEAP_MIN_CAP_MJ, FCU_LEAP_CLEAR_RANGE_M, LASER_KILL_RANGE_M, MAX_UNPROVEN_HEAT_SHADE_M, can_cast_away,
+    close_armed_attacker_needs_leap_first, leaps_from_a_player, point_within_a_leap, shade_within_a_leap,
     should_cast_for_escape, should_cast_out_of_heat,
 };
 use ghost_world::leap::simulate_leap_leg;
@@ -157,11 +157,21 @@ fn threat_origin(state: &WorldState) -> Option<Vec3> {
 /// (or outward anti-sun when no threat position is known) so the ship rapidly clears the 12 km
 /// Cutting Laser kill envelope before plotting a Cast.
 pub fn open_range_escape_point(state: &WorldState, from: Vec3) -> Vec3 {
+    straight_away(state, from, PLAYER_HUNTER_CLEAR_M.max(60_000.0))
+}
+
+/// Where a Leap that goes on until the escape lets go of it leads: as far as one may, but for what the ship still moves
+/// before its order goes out.
+pub(crate) fn far_escape_point(state: &WorldState, from: Vec3) -> Vec3 {
+    straight_away(state, from, 0.95 * MAX_ESCAPE_LEAP_M)
+}
+
+fn straight_away(state: &WorldState, from: Vec3, far_m: f64) -> Vec3 {
     let dir = threat_origin(state)
         .and_then(|t| normalize(sub(from, t)))
         .or_else(|| normalize(sub(from, state.nearest_sun(from))))
         .unwrap_or([1.0, 0.0, 0.0]);
-    add(from, scale(dir, PLAYER_HUNTER_CLEAR_M.max(60_000.0)))
+    add(from, scale(dir, far_m))
 }
 
 /// Guards a single escape Leap target against cross-system stale coordinates or capacitor infeasibility.
@@ -669,7 +679,8 @@ pub async fn cast_away(
     state: &WorldState,
     options: &RunOptions,
 ) -> Result<String> {
-    let options = &RunOptions { is_fleeing: true, ..options.clone() };
+    let casts_anyway = state.cap_mj < ESCAPE_LEAP_MIN_CAP_MJ;
+    let options = &RunOptions { is_fleeing: true, casts_anyway, ..options.clone() };
     match cast_to_cold_space(client, state, options).await {
         Ok(pt) => {
             return Ok(format!(
