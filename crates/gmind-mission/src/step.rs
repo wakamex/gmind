@@ -483,7 +483,8 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         alternate_follow_lead: Option<bool>,
         /// How long after each order to fire the drill takes it that the slug leaves the gun, in seconds, which it aims
-        /// by: by default 0.05, as the Railgun's slug does. Each `drill_shot` says in `launch_s` what it aimed by.
+        /// by: by default 0.075, as the Railgun's slug does on average. Each `drill_shot` says in `launch_s` what it
+        /// aimed by.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(extend("minimum" = 0))]
         launch_s: Option<f64>,

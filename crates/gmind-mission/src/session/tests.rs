@@ -4471,9 +4471,11 @@ async fn fight_back_moves_by_the_pilots_strategy_against_a_hunter_and_lets_go_fo
             let moves_s = game.keyed_s.into_iter().chain(game.engaged.first().map(|(at, _)| *at)).fold(f64::INFINITY, f64::min);
             let (fires_s, hit_s) = (gun.shots[0].0, them.first_hit_s.unwrap_or(f64::INFINITY));
             assert!(moves_s < 1.0 && fires_s < 2.0 && fires_s < hit_s, "{summary}: moves at {moves_s:.2} s, fires at {fires_s:.2} s, hit at {hit_s:.2} s");
-            // Each slug that got to Raider tells whether a Leap drove them as it left and as it got there.
+            // Each slug that got to Raider tells whether a Leap drove them as it left and as it got there, but for one fired
+            // so late that the run ends before the look that follows it.
             let slugs = named(&log, "fight_slug");
-            assert_eq!(slugs.len(), them.taken.len(), "{summary}: {slugs:?}");
+            let late = gun.shots.last().is_some_and(|shot| shot.0 > game.time_s - 2.0);
+            assert!(slugs.len() == them.taken.len() || late && slugs.len() + 1 == them.taken.len(), "{summary}: {slugs:?}");
             for (slug, (launch, arrival, _)) in slugs.iter().zip(&them.taken) {
                 let read = [&slug["leaping_at_launch"], &slug["leaping_at_arrival"]].map(Value::as_bool);
                 assert!(read.iter().all(Option::is_some), "{summary}: {slug}");
@@ -4575,6 +4577,9 @@ async fn fight_back_fires_every_online_gun_of_the_aimed_ones_name_each_at_its_ow
     };
     assert_eq!(told(&game.gun) + told(&game.second_gun), first.len() + second.len());
     assert_eq!(named(&log, "fight_shot").len(), first.len() + second.len());
+    // Each slug aims by a look taken right before its order, also the second gun's after the first gun's questions.
+    let ages: Vec<f64> = named(&log, "fight_shot").iter().map(|shot| shot["look_age_s"].as_f64().unwrap()).collect();
+    assert!(ages.iter().all(|age_s| *age_s < 0.04), "{ages:?}");
 }
 
 #[tokio::test(start_paused = true)]
