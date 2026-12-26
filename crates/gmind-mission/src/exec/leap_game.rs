@@ -1892,7 +1892,7 @@ impl LeapGame {
     fn ball(&self, id: &str) -> Option<(Vec3, f64)> {
         match id {
             "rock-1" => self.rock,
-            "gate-1" => self.gate,
+            "7001" => self.gate,
             _ if self.parts.iter().any(|part| part.0 == id) => {
                 let radius = self.parts.iter().find(|part| part.0 == id)?.1;
                 self.rock.map(|(centre, _)| (centre, radius))
@@ -2226,7 +2226,7 @@ impl LeapGame {
                 });
                 let toward = args["ball_id"].as_str().and_then(|id| Some((id, self.ball(id)?)));
                 let wrecks = self.wrecks.iter().map(|wreck| (wreck.0, (wreck.2, HULL_M)));
-                let (rock, gate) = (self.rock.map(|rock| ("rock-1", rock)), self.gate.map(|gate| ("gate-1", gate)));
+                let (rock, gate) = (self.rock.map(|rock| ("rock-1", rock)), self.gate.map(|gate| ("7001", gate)));
                 let hulls: Vec<_> = wrecks.chain(rock).chain(gate).collect();
                 // What a beam touches from the start blinds the whole look.
                 let from_m = |(centre, radius): &(Vec3, f64)| norm(sub(*centre, self.position)) - radius;
@@ -2431,7 +2431,7 @@ impl LeapGame {
                 });
                 let shows_gate = self.jump_stage() == 0 && args["lootable_only"] != true;
                 let gate = self.gate.filter(|_| shows_gate).map(|(centre, radius)| json!({
-                    "ball_id": "gate-1", "group_name": "Stargate", "name": "Stargate (SYS-B)",
+                    "ball_id": "7001", "group_name": "Stargate", "name": "Stargate (SYS-B)",
                     "item_id": GATE_ITEM_ID, "distance": norm(sub(centre, self.position)) - radius
                 }));
                 json!({"objects": near.chain(gate).collect::<Vec<Value>>()})

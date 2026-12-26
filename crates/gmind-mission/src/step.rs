@@ -1212,6 +1212,10 @@ fn parse_step(item: &Value) -> Result<MissionStep> {
     if let Some(kind) = item["do"].as_str() {
         item.as_object().into_iter().flatten().try_for_each(|(field, _)| refuse_old_field(kind, field))?;
     }
+    if let Some(id) = item["target"].as_str().filter(|id| id.parse::<u64>().is_err()) {
+        let named = format!(r#"{{"type": {id:?}}} or {{"assembly": {id:?}}}"#);
+        bail!("{id:?} is no ball id, which is a number: name the target as {named}");
+    }
     Ok(serde_json::from_value(item.clone())?)
 }
 
@@ -1282,6 +1286,18 @@ mod tests {
         let encoded = serde_json::to_string(&steps).unwrap();
         let reparsed = parse_mission_str(&encoded).unwrap();
         assert_eq!(reparsed, steps);
+    }
+
+    #[test]
+    fn a_target_without_a_form_is_the_number_of_a_ball() {
+        let read = |target| parse_mission_str(&format!(r#"[{{"do": "travel", "target": {target}}}]"#));
+        for target in [r#""9000000000000000001""#, r#"{"type": "Frail Mycena"}"#] {
+            read(target).unwrap();
+        }
+        for target in [r#""Frail Mycena""#, r#""""#, r#""12 13""#, r#""-1""#] {
+            let err = format!("{:#}", read(target).unwrap_err());
+            assert!(err.contains(&format!(r#"{{"type": {target}}}"#)) && err.contains("at index 0"), "{err}");
+        }
     }
 
     #[test]

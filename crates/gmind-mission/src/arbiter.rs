@@ -2555,9 +2555,9 @@ pub(crate) mod tests {
             {"kind": "use_item", "item_type": "Thermal Salve", "completed": false},
             {"kind": "fly_to_point", "point": [1.0, 2.0, 3.0], "gap_m": 100.0},
             {"kind": "wait_until", "duration_ms": 5000},
-            {"kind": "jump_gate", "target_ball_id": "gate-1"},
+            {"kind": "jump_gate", "target_ball_id": "7001"},
             {"kind": "jump_gate", "gate_to": "SYS-B", "origin_system_id": 30_000_001},
-            {"kind": "delegated_step", "step": {"do": "dock", "target": "dock-1"}, "completed": false},
+            {"kind": "delegated_step", "step": {"do": "dock", "target": "7002"}, "completed": false},
             {"kind": "seek_shade", "max_external_k": 50.0},
         ]);
         let goal = json!({"kind": "sequence", "steps": steps, "cursor": 7});
@@ -2573,8 +2573,8 @@ pub(crate) mod tests {
             r#"[{"do": "undock"}, {"do": "refuel", "amount": 3, "floor_kg": 500},
                 {"do": "refuel", "fuel_type": "D-Fuel", "floor_kg": 400, "to_kg": 400},
                 {"do": "use", "type": "Thermal Salve"}, {"do": "travel", "point": [1, 2, 3], "gap": 100},
-                {"do": "wait", "seconds": 5}, {"do": "jump", "target": "gate-1"}, {"do": "jump", "gate_to": "SYS-B"},
-                {"do": "dock", "target": "dock-1"}, {"do": "shade"}]"#,
+                {"do": "wait", "seconds": 5}, {"do": "jump", "target": "7001"}, {"do": "jump", "gate_to": "SYS-B"},
+                {"do": "dock", "target": "7002"}, {"do": "shade"}]"#,
         );
         let GoalKind::Sequence { steps: mut wanted, .. } = same.goal else { panic!() };
         assert_eq!(one.goal, wanted[4]);

@@ -921,7 +921,7 @@ mod tests {
         let gate = [500_000.0, 0.0, 0.0];
         let to_gate = json!({"do": "cast", "gate_to": "SYS-B"});
         let through = json!({"do": "jump", "gate_to": "SYS-B"});
-        let by_ball = json!({"do": "jump", "target": "gate-1"});
+        let by_ball = json!({"do": "jump", "target": "7001"});
         for (steps, landing_k, salves) in [
             (json!([through]), 480.0, 1),
             (json!([to_gate, through]), 480.0, 1),

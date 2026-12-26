@@ -2116,7 +2116,7 @@ mod tests {
         );
         client.set_default(
             "list_overview",
-            json!({"objects": [{"ball_id": "gate-1", "item_id": 60000001, "group_name": "Stargate", "name": "Stargate (SYS-B)", "distance": 500_000.0}]}),
+            json!({"objects": [{"ball_id": "7001", "item_id": 60000001, "group_name": "Stargate", "name": "Stargate (SYS-B)", "distance": 500_000.0}]}),
         );
         client.set_default(
             "get_cast_quote",
@@ -2160,7 +2160,7 @@ mod tests {
         );
         hot_client.set_default(
             "list_overview",
-            json!({"objects": [{"ball_id": "gate-1", "item_id": 60000001, "group_name": "Stargate", "name": "Stargate (HOT-SYS)", "distance": 500_000.0}]}),
+            json!({"objects": [{"ball_id": "7001", "item_id": 60000001, "group_name": "Stargate", "name": "Stargate (HOT-SYS)", "distance": 500_000.0}]}),
         );
         hot_client.set_default(
             "get_cast_quote",

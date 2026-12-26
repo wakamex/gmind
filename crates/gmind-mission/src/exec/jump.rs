@@ -376,7 +376,7 @@ mod tests {
             (json!([cast("SYS-B"), {"do": "recharge", "to": 250}, jump("SYS-B"), jump("SYS-C")]), 2),
             (json!([{"do": "cast", "target_id": 9}, jump("SYS-B")]), 1),
             (json!([{"do": "cast", "point": [9.0e9, 0.0, 0.0]}, jump("SYS-B")]), 2),
-            (json!([{"do": "jump", "target": "gate-1"}]), 0),
+            (json!([{"do": "jump", "target": "7001"}]), 0),
             (json!([cast("SYS-B"), {"do": "go_home"}, jump("SYS-B")]), 5),
             (json!([{"do": "extract"}, {"do": "extract", "cast_away": false}, {"do": "wait", "seconds": 5}]), 1),
         ] {
@@ -401,7 +401,7 @@ mod tests {
         let gate = [500_000.0, 0.0, 0.0];
         let by_name = json!({"do": "jump", "gate_to": "SYS-B"});
         // The game casts to a gate, not to a ball.
-        let by_ball = json!({"do": "jump", "target": "gate-1"});
+        let by_ball = json!({"do": "jump", "target": "7001"});
         for (case, away_m, landing_m, short_m, jump, fuel_kg, casts, why) in [
             ("near", NEAR_M, LANDS_M, 0.0, &by_name, 900.0, 0, None),
             ("far", FAR_M, LANDS_M, 0.0, &by_name, 900.0, 1, None),
@@ -568,7 +568,7 @@ mod tests {
         client.set_default(
             "list_overview",
             json!({"objects": [{
-                "ball_id": "gate-1",
+                "ball_id": "7001",
                 "type_name": "Stargate",
                 "name": "Stargate (SYS-HOME)",
                 "distance": 5409.5
@@ -630,7 +630,7 @@ mod tests {
         client.set_default(
             "list_overview",
             json!({"objects": [{
-                "ball_id": "gate-1",
+                "ball_id": "7001",
                 "type_name": "Stargate",
                 "name": "Stargate (SYS-HOME)",
                 "distance": 2250.0

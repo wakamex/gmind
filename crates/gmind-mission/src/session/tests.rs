@@ -5728,7 +5728,7 @@ async fn a_jump_neither_ends_the_session_nor_counts_as_strain_to_escape() {
     for (hangs_s, ticks) in [(0.0, 25), (60.0, 85)] {
         let mut game = LeapGame::new([520_000.0, 0.0, 0.0], gate, 0.0);
         game.gate = Some((gate, 18_200.0));
-        game.call("jump", json!({"ball_id": "gate-1"})).await.unwrap();
+        game.call("jump", json!({"ball_id": "7001"})).await.unwrap();
         game.jump_times.iter_mut().skip(2).for_each(|at| *at += hangs_s);
         let dir = temp_dir("jump_by_hand");
         let (_, log) = Box::pin(watch_session(&mut game, &dir, ticks, None)).await.unwrap();

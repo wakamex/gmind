@@ -451,7 +451,7 @@ mod tests {
         let [to_b, to_c] = ["SYS-B", "SYS-C"].map(|system| json!({"do": "jump", "gate_to": system}));
         let [at_b, at_c] = ["SYS-B", "SYS-C"].map(|system| json!({"do": "cast", "gate_to": system}));
         let by_id = json!({"do": "cast", "target_id": 9});
-        let by_ball = json!({"do": "jump", "target": "gate-1"});
+        let by_ball = json!({"do": "jump", "target": "7001"});
         let to_point = json!({"do": "cast", "point": [9.0e9, 0.0, 0.0]});
         let harvest = json!({"do": "harvest", "kind": "Silicate", "yields": {"Silicate": 1}, "stock": 9});
         const FAR_M: f64 = 2.0e9;
